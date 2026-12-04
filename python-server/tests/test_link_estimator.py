@@ -19,6 +19,7 @@ os.chdir(_SCRATCH)
 import format_selector  # noqa: E402
 import link_estimator  # noqa: E402
 import server_app as S  # noqa: E402
+import shared  # noqa: E402
 
 
 class environ:
@@ -70,6 +71,29 @@ class LinkEstimator(unittest.TestCase):
             for _ in range(3):
                 out = S.record_format_outcome(0, 0, "min_latency", "raw_blob", bytes=2_500_000, latency_s=2.0).structured_content
         self.assertAlmostEqual(out["link_mbps_estimate"], 10.0)
+
+    def test_round_trip_time_is_the_median_of_enough_reports(self):
+        for seconds in (0.080, None, 0.0, 0.082):
+            link_estimator.observe_rtt(seconds)
+        self.assertIsNone(link_estimator.estimate_rtt_ms())
+        link_estimator.observe_rtt(2.0)
+        self.assertAlmostEqual(link_estimator.estimate_rtt_ms(), 82.0)
+
+    def test_the_data_plane_answers_an_empty_ping(self):
+        response = shared.client(S.app).get("/ping")
+        self.assertEqual((response.status_code, response.content), (204, b""))
+
+    def test_the_inline_rule_uses_the_learned_link_only_when_enabled_and_nothing_is_configured(self):
+        os.environ.pop("FORMAT_LATENCY_RTT_MS", None)
+        for _ in range(3):
+            S.record_format_outcome(0, 0, "min_latency", "raw_blob", bytes=1_250_000, latency_s=1.0, rtt_s=0.001)  # 10 Mbit/s, 1 ms
+        with environ(FORMAT_INLINE_MAX_BYTES="1000000"):
+            self.assertTrue(S._should_inline(200_000))  # nothing learned is used: only the size cap applies
+            with environ(FORMAT_LEARN_LINK="1"):
+                self.assertFalse(S._should_inline(200_000))  # 54 ms of extra transfer to save a 1 ms round trip
+                self.assertTrue(S._should_inline(1_000))
+                with environ(FORMAT_LATENCY_RTT_MS="500"):
+                    self.assertTrue(S._should_inline(200_000))
 
 
 if __name__ == "__main__":

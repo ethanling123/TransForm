@@ -12,6 +12,7 @@ import base64
 import hashlib
 
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, Iterable, Optional
 from urllib.parse import urlsplit
@@ -499,6 +500,20 @@ async def call_bird_query_run_inline(
     return data
 
 
+async def measure_rtt(client: httpx.AsyncClient, *, base_url: str = "http://localhost:8000", samples: int = 3) -> float:
+    """Round-trip time to the server in seconds: the fastest of a few empty requests on the data plane.
+
+    Any reply is one round trip, so the status is ignored (a server without /ping answers 404). An MCP ping is not used
+    because it costs about two round trips plus fixed overhead.
+    """
+    best = float("inf")
+    for _ in range(1 + samples):  # the first request may open the connection
+        t0 = time.perf_counter()
+        await client.get(base_url + "/ping")
+        best = min(best, time.perf_counter() - t0)
+    return best
+
+
 async def call_record_format_outcome(
     session: ClientSession,
     n_rows: int,
@@ -509,8 +524,9 @@ async def call_record_format_outcome(
     bytes: Optional[int] = None,
     latency_s: Optional[float] = None,
     time_to_first_rows_s: Optional[float] = None,
+    rtt_s: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Call record_format_outcome to update server-side MAB state."""
+    """Call record_format_outcome to update server-side MAB state; `rtt_s` (see measure_rtt) feeds the server's link estimate."""
     args: Dict[str, Any] = {
         "n_rows": n_rows,
         "n_cols": n_cols,
@@ -520,6 +536,8 @@ async def call_record_format_outcome(
         "latency_s": latency_s,
         "time_to_first_rows_s": time_to_first_rows_s,
     }
+    if rtt_s is not None:  # left out otherwise, so servers without the parameter (the Java one) still accept the call
+        args["rtt_s"] = rtt_s
     result = await session.call_tool("record_format_outcome", arguments=args)
     data = result.structuredContent or {}
     return data if isinstance(data, dict) else {}
@@ -566,6 +584,22 @@ async def fetch_blob(client: httpx.AsyncClient, url: str) -> bytes:
     resp = await client.get(url)
     resp.raise_for_status()
     return resp.content
+
+
+def decode_json_zstd(body: bytes, uncompressed_bytes: int) -> list:
+    """Records from a json_zstd_blob body; the size is `decode.uncompressed_bytes` or the X-Uncompressed-Bytes header."""
+    import json
+
+    import pyarrow as pa
+
+    return json.loads(pa.Codec("zstd").decompress(body, decompressed_size=int(uncompressed_bytes), asbytes=True))
+
+
+async def fetch_json_zstd(client: httpx.AsyncClient, url: str) -> tuple:
+    """(bytes on the wire, records) for a json_zstd_blob URL."""
+    resp = await client.get(url)
+    resp.raise_for_status()
+    return len(resp.content), decode_json_zstd(resp.content, resp.headers["x-uncompressed-bytes"])
 
 
 async def fetch_stream_chunks(

@@ -59,7 +59,13 @@ class FeasibleArmsTest(unittest.TestCase):
         self.assertEqual(pick, format_selector.select_format_with_hints(CONTEXT, TABLE_HINTS))
 
     def test_every_arm_is_in_one_of_the_two_sets(self):
-        self.assertEqual(set(format_mab.TABLE_FORMATS) | set(format_mab.UNSTRUCTURED_FORMATS), set(format_mab.FORMATS))
+        self.assertEqual({*format_mab.TABLE_FORMATS, *format_mab.UNSTRUCTURED_FORMATS, "json_zstd_blob"}, set(format_mab.FORMATS))
+
+    def test_compressed_json_is_a_table_arm_only_when_its_size_is_hinted(self):
+        state = state_favouring("json_zstd_blob")
+        self.assertNotEqual(format_mab.select_format_with_mab(CONTEXT, TABLE_HINTS, state, epsilon=0.0), "json_zstd_blob")
+        hinted = {**TABLE_HINTS, "json_zstd_bytes": 1}
+        self.assertEqual(format_mab.select_format_with_mab(CONTEXT, hinted, state, epsilon=0.0), "json_zstd_blob")
 
 
 if __name__ == "__main__":

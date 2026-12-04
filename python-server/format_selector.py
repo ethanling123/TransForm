@@ -31,6 +31,7 @@ FormatName = Literal[
     "parquet_stream",
     "arrow_ipc_blob",
     "arrow_ipc_stream",
+    "json_zstd_blob",  # the JSON records under zstd; a candidate only when the hints carry json_zstd_bytes
     # Unstructured payload arms (text/blob)
     "text_inline",
     "raw_blob",
@@ -136,14 +137,17 @@ def _min_blob_format(
     json_bytes: int,
     parquet_bytes: int,
     arrow_ipc_bytes: Optional[int],
+    json_zstd_bytes: Optional[int] = None,
 ) -> FormatName:
-    """Pick json, parquet_blob, or arrow_ipc_blob with smallest hinted size (tie: json < parquet < ipc)."""
+    """Pick the blob arm with the smallest hinted size (tie: json < json_zstd < parquet < ipc)."""
     candidates: list[tuple[int, int, FormatName]] = [
         (json_bytes, 0, "json"),
-        (parquet_bytes, 1, "parquet_blob"),
+        (parquet_bytes, 2, "parquet_blob"),
     ]
+    if json_zstd_bytes is not None:
+        candidates.append((json_zstd_bytes, 1, "json_zstd_blob"))
     if arrow_ipc_bytes is not None:
-        candidates.append((arrow_ipc_bytes, 2, "arrow_ipc_blob"))
+        candidates.append((arrow_ipc_bytes, 3, "arrow_ipc_blob"))
     return min(candidates, key=lambda t: (t[0], t[1]))[2]
 
 
@@ -221,21 +225,27 @@ def _min_blob_format_latency(
     json_bytes: int,
     parquet_bytes: int,
     arrow_ipc_bytes: Optional[int],
+    json_zstd_bytes: Optional[int] = None,
 ) -> FormatName:
     """
     Minimize ACE-style score when FORMAT_LATENCY_NETWORK_MBPS > 0; else same as _min_blob_format.
     When MBPS == 0 but decode defaults matter, use bytes-only (backward compatible).
     """
-    if _get_network_mbps() <= 0.0:
-        return _min_blob_format(json_bytes, parquet_bytes, arrow_ipc_bytes)
+    mbps = _get_network_mbps()
+    if mbps <= 0.0:
+        return _min_blob_format(json_bytes, parquet_bytes, arrow_ipc_bytes, json_zstd_bytes)
 
     candidates: list[tuple[float, int, FormatName]] = [
         (_estimated_e2e_latency_seconds(json_bytes, "json"), 0, "json"),
-        (_estimated_e2e_latency_seconds(parquet_bytes, "parquet_blob"), 1, "parquet_blob"),
+        (_estimated_e2e_latency_seconds(parquet_bytes, "parquet_blob"), 2, "parquet_blob"),
     ]
+    if json_zstd_bytes is not None:
+        # The compressed bytes cross the link; the client then parses the whole JSON (zstd decompression is not modelled).
+        seconds = (json_zstd_bytes * 8.0) / (mbps * 1_000_000.0) + json_bytes * _decode_ns_per_byte("json") / 1e9
+        candidates.append((seconds, 1, "json_zstd_blob"))
     if arrow_ipc_bytes is not None:
         candidates.append(
-            (_estimated_e2e_latency_seconds(arrow_ipc_bytes, "arrow_ipc_blob"), 2, "arrow_ipc_blob")
+            (_estimated_e2e_latency_seconds(arrow_ipc_bytes, "arrow_ipc_blob"), 3, "arrow_ipc_blob")
         )
     return min(candidates, key=lambda t: (t[0], t[1]))[2]
 
@@ -325,8 +335,11 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
     ):
         return "json"
 
+    json_zstd_b = hints.get("json_zstd_bytes")
+    json_zstd_bytes = int(json_zstd_b) if json_zstd_b is not None else None
+
     if target == OptimizationTarget.MIN_BYTES:
-        return _min_blob_format(json_bytes, parquet_bytes, arrow_ipc_bytes)
+        return _min_blob_format(json_bytes, parquet_bytes, arrow_ipc_bytes, json_zstd_bytes)
 
     if target == OptimizationTarget.MIN_TIME_TO_FIRST_ROWS:
         want_stream = context.prefer_streaming or n_rows >= ROWS_STREAM_FAVOR
@@ -346,7 +359,7 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
         return _min_blob_format_latency(json_bytes, parquet_bytes, arrow_ipc_bytes)
 
     # MIN_LATENCY: min-bytes proxy, or ACE-style transfer+decode when FORMAT_LATENCY_NETWORK_MBPS > 0.
-    return _min_blob_format_latency(json_bytes, parquet_bytes, arrow_ipc_bytes)
+    return _min_blob_format_latency(json_bytes, parquet_bytes, arrow_ipc_bytes, json_zstd_bytes)
 
 
 def get_default_target() -> OptimizationTarget:

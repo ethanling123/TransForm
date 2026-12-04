@@ -37,7 +37,7 @@ class Registry(unittest.TestCase):
         selectable = set(arms.REGISTRY.names(selectable_only=True))
         self.assertEqual(selectable, set(format_mab.FORMATS))
         self.assertEqual(selectable, set(typing.get_args(format_selector.FormatName)))
-        self.assertEqual(selectable, set(LEGACY))
+        self.assertEqual(selectable, {*LEGACY, "json_zstd_blob"})
 
     def test_new_table_arms_are_registered_but_not_selectable(self):
         for name in NEW_TABLE_ARMS:

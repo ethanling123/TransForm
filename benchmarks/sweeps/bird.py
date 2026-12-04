@@ -32,6 +32,32 @@ def rebase(url: str, base_url: str) -> str:
     return f"{base_url}{parts.path}" + (f"?{parts.query}" if parts.query else "")
 
 
+ZSTD = pa.Codec("zstd", compression_level=3)  # the level of the server's zstd_blob arm
+
+
+def text_baselines(records) -> dict:
+    """Bytes of the JSON records and of the same rows as CSV, raw and under zstd, with the zstd round-trip time.
+
+    Computed on the client from the records it already holds: these are sizes a text format would put on the wire, not
+    measured transfers.
+    """
+    out = {}
+    buf = io.StringIO()
+    if records:
+        writer = csv.DictWriter(buf, fieldnames=list(records[0]))
+        writer.writeheader()
+        writer.writerows(records)
+    for name, raw in (("json", json.dumps(records, separators=(",", ":")).encode()), ("csv", buf.getvalue().encode())):
+        t0 = time.perf_counter()
+        packed = ZSTD.compress(raw, asbytes=True)
+        ZSTD.decompress(packed, decompressed_size=len(raw), asbytes=True)
+        out[f"{name}_zstd_codec_s"] = time.perf_counter() - t0
+        out[f"{name}_zstd_bytes"] = len(packed)
+        if name == "csv":
+            out["csv_bytes"] = len(raw)
+    return out
+
+
 async def measure_query(session, client, base_url: str, db_id: str, sql: str):
     row = {"db_id": db_id}
 
@@ -42,6 +68,7 @@ async def measure_query(session, client, base_url: str, db_id: str, sql: str):
     row["json_s"] = time.perf_counter() - t0
     row["json_bytes"] = len(json.dumps(records, separators=(",", ":")).encode())
     row["n_rows"] = len(records)
+    row.update(text_baselines(records))
 
     t_mat = time.perf_counter()
     meta = await call_bird_query_materialize(session, db_id=db_id, sql=sql)

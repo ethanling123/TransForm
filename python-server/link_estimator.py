@@ -2,7 +2,8 @@
 
 The server cannot see when a client finishes receiving, so the client reports the bytes it downloaded and how long that
 took through `record_format_outcome`. The estimate is the median of the most recent rates from downloads large enough that
-round trips do not dominate. It is a single estimate for the whole server: it assumes the clients share one link.
+round trips do not dominate. Round-trip time is learned the same way, from times the client measured and reported as
+`rtt_s`. Both are single estimates for the whole server: they assume the clients share one link.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ MIN_OBSERVATIONS = 3
 WINDOW = 10
 
 _rates: Deque[float] = deque(maxlen=WINDOW)
+_rtts: Deque[float] = deque(maxlen=WINDOW)
 
 
 def enabled() -> bool:
@@ -34,5 +36,17 @@ def estimate_mbps() -> Optional[float]:
     return statistics.median(_rates) if len(_rates) >= MIN_OBSERVATIONS else None
 
 
+def observe_rtt(seconds: Optional[float]) -> None:
+    """A round-trip time the client measured on the data plane (an empty request, see client.mcp_client.measure_rtt)."""
+    if seconds is not None and seconds > 0:
+        _rtts.append(seconds * 1000.0)
+
+
+def estimate_rtt_ms() -> Optional[float]:
+    """Median recent round-trip time in milliseconds, or None until MIN_OBSERVATIONS were reported."""
+    return statistics.median(_rtts) if len(_rtts) >= MIN_OBSERVATIONS else None
+
+
 def reset() -> None:
     _rates.clear()
+    _rtts.clear()

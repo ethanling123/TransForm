@@ -37,9 +37,13 @@ from client.mcp_client import (
     call_large_json,
     call_large_parquet_blob,
     call_large_result_auto,
+    call_record_format_outcome,
     connect,
+    decode_json_zstd,
     fetch_blob,
+    fetch_json_zstd,
     fetch_stream_chunks,
+    measure_rtt,
     register_materialized,
 )
 
@@ -83,13 +87,18 @@ async def table_formats(session, client, rid, n_rows, n_cols):
         data = await fetch_blob(client, (await call_large_arrow_ipc_blob(session, n_rows, n_cols, **kw))["url"])
         return len(data), ipc.open_file(pa.BufferReader(data)).read_all().num_rows
 
-    async def selector():
-        out = await call_large_result_auto(session, n_rows, n_cols, result_id=rid, optimization_target="min_latency")
+    async def selector(target="min_latency"):
+        out = await call_large_result_auto(session, n_rows, n_cols, result_id=rid, optimization_target=target)
         chosen = out["chosen_format"]
         if out.get("decode", {}).get("arm"):
             chosen += ":" + out["decode"]["arm"]
         if chosen == "json":
             return len(json.dumps(out["payload"], separators=(",", ":")).encode()), -1, chosen
+        if chosen == "json_zstd_blob":
+            if "inline_bytes" in out:
+                return len(out["inline_bytes"]), len(decode_json_zstd(out["inline_bytes"], out["decode"]["uncompressed_bytes"])), chosen + " inline"
+            wire, records = await fetch_json_zstd(client, out["decode"]["url"])
+            return wire, len(records), chosen
         if "inline_bytes" in out:
             return len(out["inline_bytes"]), -1, chosen + " inline"
         url = out["decode"]["url"]
@@ -120,7 +129,9 @@ async def main():
     parser.add_argument("--learn", action="store_true", help="report a few downloads to the server, then let the selector choose")
     parser.add_argument("--ranges", action="store_true", help="download one 8 MB payload over 1, 2, 4 and 8 connections")
     parser.add_argument("--conditional", action="store_true", help="synthetic: fetch a result, then fetch it again with If-None-Match")
+    parser.add_argument("--large", action="store_true", help="with --breakdown: results of 10K to 80K rows (up to about 2 MB)")
     parser.add_argument("--tables", action="store_true", help="only time the selector on three larger uploaded tables")
+    parser.add_argument("--text-arm", action="store_true", help="mid-sized tables: every arm including compressed JSON, then the selector")
     args = parser.parse_args()
     profile = os.environ.get("PROFILE", "unshaped")
     rows = []
@@ -147,7 +158,9 @@ async def main():
         record("link", f"4 MB download = {len(resp.content) * 8 / download_s / 1e6:.1f} Mbit/s", "", len(resp.content), download_s)
 
         if args.breakdown:
-            await breakdown(session, client, record)
+            if args.learn:
+                await report_link(session, client, record)
+            await breakdown(session, client, record, args.large, max(5, args.reps))
             return _write(args.out, rows)
         if args.learn:
             await learn_link(session, client, record)
@@ -160,6 +173,9 @@ async def main():
             return _write(args.out, rows)
         if args.tables:
             await larger_tables(session, client, record, args.reps)
+            return _write(args.out, rows)
+        if args.text_arm:
+            await text_arm_experiment(session, client, record, args.reps)
             return _write(args.out, rows)
         up = await register_materialized(client, _parquet(uploaded_table(UPLOADED_ROWS)))
         for workload, rid, n_rows, n_cols in ((f"generated {SYNTHETIC_ROWS}x10", None, SYNTHETIC_ROWS, 10),
@@ -240,21 +256,26 @@ async def ranges_experiment(session, client, record, reps):
         record("ranges 8 MB", f"{label} = {len(data) * 8 / statistics.median(times) / 1e6:.1f} Mbit/s", "", len(data), statistics.median(times))
 
 
-async def learn_link(session, client, record):
-    """Report downloads to record_format_outcome, then run the unstructured selector with whatever the server learned."""
+async def report_link(session, client, record):
+    """Report four 1 MB downloads and a measured round-trip time each, so the server has a link estimate."""
     rid = (await client.post("http://localhost:8000/materialized-raw", content=os.urandom(1_000_000),
                              headers={"Content-Type": "application/octet-stream"})).json()["result_id"]
-    estimate = None
+    out = {}
     url = await raw_url(session, rid)
     for _ in range(4):
         t = time.perf_counter()
         body = (await client.get(url)).content
         seconds = time.perf_counter() - t
-        out = await session.call_tool("record_format_outcome", arguments={
-            "n_rows": 0, "n_cols": 0, "optimization_target": "min_latency", "format_used": "raw_blob",
-            "bytes": len(body), "latency_s": seconds})
-        estimate = (out.structuredContent or {}).get("link_mbps_estimate")
-    record("learned link", f"server estimate = {estimate if estimate is None else round(estimate, 1)} Mbit/s", "", 0, 0.0)
+        out = await call_record_format_outcome(session, 0, 0, optimization_target="min_latency", format_used="raw_blob", bytes=len(body),
+                                               latency_s=seconds, rtt_s=await measure_rtt(client))
+    mbps, rtt = out.get("link_mbps_estimate"), out.get("link_rtt_ms_estimate")
+    record("learned link", f"server estimate = {mbps if mbps is None else round(mbps, 1)} Mbit/s", "", 0, 0.0)
+    record("learned link", f"server rtt estimate = {rtt if rtt is None else round(rtt, 1)} ms", "", 0, 0.0)
+
+
+async def learn_link(session, client, record):
+    """Report downloads to record_format_outcome, then run the unstructured selector with whatever the server learned."""
+    await report_link(session, client, record)
     ns = Namespace(server_port=8000, port=8000)
     text = b"".join(b'{"id":%d,"user":"user-%d","event":"click","path":"/item/%d"}\n' % (i, i % 300, i % 977) for i in range(9_000))
     for name, data, mime in (("text 600 KB (compressible)", text, "text/plain"), ("bytes 1 MB (incompressible)", os.urandom(1_000_000), "application/octet-stream")):
@@ -284,6 +305,28 @@ async def _larger_tables(session, client, record, reps):
         record(f"tables {label}", "selector min_latency", runs[-1][2], runs[0][0], statistics.median(r[1] for r in runs))
 
 
+async def text_arm_experiment(session, client, record, reps):
+    """Tables between the inline cutoff and 1 MB of JSON, where compressed JSON competes: each arm forced (tool call, fetch
+    and decode), then the selector under both targets. Needs FORMAT_TEXT_ARMS=1 on the server."""
+    for n in (100, 400, 1600, 6400):
+        up = await register_materialized(client, _parquet(uploaded_table(n)))
+        rid = up["result_id"]
+
+        async def text_fmt():
+            out = await session.call_tool("fetch_arm", arguments={"arm": "json_zstd_blob", "result_id": rid})
+            wire, records = await fetch_json_zstd(client, out.structuredContent["url"])
+            return wire, len(records)
+
+        formats = await table_formats(session, client, rid, n, 6)
+        selector = formats.pop()[1]
+        formats += [("json_zstd_blob", text_fmt), ("selector min_bytes", lambda: selector("min_bytes")),
+                    ("selector min_latency", lambda: selector("min_latency"))]
+        for label, fn in formats:
+            await timed(fn, n)
+            runs = [await timed(fn, n) for _ in range(reps)]
+            record(f"text arm {n} rows", label, runs[-1][2], runs[-1][0], statistics.median(r[1] for r in runs))
+
+
 def _write(out, rows):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", newline="") as f:
@@ -292,10 +335,13 @@ def _write(out, rows):
         w.writerows(rows)
 
 
-async def breakdown(session, client, record):
+async def breakdown(session, client, record, large=False, reps=5):
     """Where the time of a small result goes: the tool call, the first fetch, a repeat fetch on the same connection,
     and a fetch on a brand-new connection (the cost an inline arm would avoid)."""
-    for label, n in (("small 2K rows", 2_000), ("5K rows", 5_000), ("10K rows", 10_000), ("medium 20K rows", 20_000)):
+    sizes = (("small 2K rows", 2_000), ("5K rows", 5_000), ("10K rows", 10_000), ("medium 20K rows", 20_000))
+    if large:
+        sizes = sizes[2:] + (("40K rows", 40_000), ("80K rows", 80_000))
+    for label, n in sizes:
         up = await register_materialized(client, _parquet(uploaded_table(n)))
         rid = up["result_id"]
         await call_large_parquet_blob(session, n, 6, result_id=rid)  # warm the server's caches
@@ -326,7 +372,7 @@ async def breakdown(session, client, record):
         record(f"breakdown {label}", "fetch, repeat same connection", "", len(data), m(repeats))
         record(f"breakdown {label}", "fetch, new connection", "", len(data), m(fresh))
         selector = [x for x in await table_formats(session, client, rid, n, 6) if x[0].startswith("selector")][0][1]
-        runs = [await timed(selector, n) for _ in range(5)]
+        runs = [await timed(selector, n) for _ in range(reps)]
         record(f"breakdown {label}", "selector call + fetch/inline", runs[-1][2], runs[-1][0], m(r[1] for r in runs))
 
 

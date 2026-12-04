@@ -136,6 +136,7 @@ class ResultConfig:
     # different codec fall through to a live encode).
     cached_parquet_codec: Optional[Tuple[str, str]] = None
     cached_arrow_ipc_codec: Optional[str] = None
+    cached_text_body: Optional[Tuple[bytes, int]] = None  # json_zstd_blob body and its uncompressed size
     owner: Optional[str] = None  # principal that created this handle (TRANSFORM_SECURE=1)
 
 
@@ -164,6 +165,7 @@ def _inherit_caches(dst_id: str, src_id: Optional[str]) -> None:
     dst.cached_parquet_codec = src.cached_parquet_codec
     dst.cached_arrow_ipc_blob_bytes = src.cached_arrow_ipc_blob_bytes
     dst.cached_arrow_ipc_codec = src.cached_arrow_ipc_codec
+    dst.cached_text_body = src.cached_text_body
     _DERIVED_BY_SOURCE.setdefault(src_id, []).append(dst_id)
 
 # Best-effort hints cache and reference store (for expensive encode-size estimates).
@@ -217,6 +219,7 @@ def _payload_cache_clear_entry(result_id: str) -> None:
             target.cached_arrow_ipc_blob_bytes = None
             target.cached_parquet_codec = None
             target.cached_arrow_ipc_codec = None
+            target.cached_text_body = None
 
 
 def _payload_cache_record(result_id: str, approx_bytes: int) -> None:
@@ -839,7 +842,7 @@ def _measure_json_bytes_from_df(df: pd.DataFrame) -> int:
     n_cols = len(df.columns)
     if n_rows * n_cols <= SMALL_PAYLOAD_CELLS:
         records = df.to_dict(orient="records")
-        return len(json.dumps(records).encode("utf-8"))
+        return len(json.dumps(records, default=str).encode("utf-8"))
     return _estimate_json_bytes_from_df(df)
 
 
@@ -1396,6 +1399,10 @@ def bird_query_run_inline(
         "arrow_ipc_bytes": int(hints["arrow_ipc_bytes"]),
         "arrow_ipc_stream_first_chunk_bytes": int(hints["arrow_ipc_stream_first_chunk_bytes"]),
     }
+    text = None
+    if _text_arm_applies(hints_for_select["json_bytes"], sel_target):
+        text = arms.encode_table_text(table, "json", "zstd", 3)
+        hints_for_select["json_zstd_bytes"] = len(text[0])
     mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
     chosen = (
         select_format_with_mab(sel_ctx, hints_for_select, mab_state)
@@ -1455,6 +1462,7 @@ def bird_query_run_inline(
         )
     except Exception:
         cfg.cached_hints = None
+    cfg.cached_text_body = text
     RESULT_REGISTRY[mid] = cfg
 
     return large_result_auto(
@@ -1960,6 +1968,8 @@ def _should_inline(encoded_bytes: int) -> bool:
         rtt_ms = float(os.environ.get("FORMAT_LATENCY_RTT_MS", "0").strip() or 0)
     except ValueError:
         rtt_ms = 0.0
+    if rtt_ms <= 0 and link_estimator.enabled():  # no configured round-trip time: use what clients have reported
+        rtt_ms = link_estimator.estimate_rtt_ms() or 0.0
     mbps = _get_network_mbps()
     if rtt_ms > 0 and mbps > 0:
         # base64 adds a third; inline while that extra transfer costs less than the round trip it saves
@@ -2021,6 +2031,25 @@ def _cost_aware_table_arm(result_id: Optional[str], chosen: str, default_bytes: 
     container = "parquet" if chosen == "parquet_blob" else "arrow_ipc"
     best, _ = cost_model.choose_table_arm(sample, table.num_rows, _table_arm_candidates(cfg, container), mbps)
     return None if best == chosen else best
+
+
+def _text_arms_enabled() -> bool:
+    """Compressed JSON (json_zstd_blob) is a selector candidate for tables unless FORMAT_TEXT_ARMS=0."""
+    return os.environ.get("FORMAT_TEXT_ARMS", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _text_arm_applies(json_bytes: int, target: OptimizationTarget) -> bool:
+    """Compressed JSON may compete for this table: a blob target, over the inline cutoff and under the size limit."""
+    return (_text_arms_enabled() and target != OptimizationTarget.MIN_TIME_TO_FIRST_ROWS
+            and _json_obvious_winner_bytes() < json_bytes <= _text_arms_max_json_bytes())
+
+
+def _text_arms_max_json_bytes() -> int:
+    """Tables whose JSON is larger than this are not tried as text: columnar wins there and encoding the JSON is not free."""
+    try:
+        return max(0, int(os.environ.get("FORMAT_TEXT_ARMS_MAX_JSON_BYTES", "1000000")))
+    except ValueError:
+        return 1_000_000
 
 
 @mcp.tool()
@@ -2260,8 +2289,31 @@ def large_result_auto(
         "arrow_ipc_stream_first_chunk_bytes": int(hints["arrow_ipc_stream_first_chunk_bytes"]),
     }
 
+    # Compressed JSON competes in the selector like any other blob arm: its size goes in as a hint.
+    text_body = None
+    if result_id is not None and _text_arm_applies(hints_for_select["json_bytes"], sel_target):
+        src_cfg = RESULT_REGISTRY[result_id]
+        if src_cfg.cached_text_body is None:  # kept so the data plane serves these bytes instead of encoding them again
+            src_cfg.cached_text_body = arms.encode_table_text(_resolve_arrow_table(src_cfg), "json", "zstd", 3)
+        text_body, text_raw_bytes = src_cfg.cached_text_body
+        hints_for_select["json_zstd_bytes"] = len(text_body)
+
     mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
     chosen = select_format_with_mab(sel_ctx, hints_for_select, mab_state) if use_mab else select_format_with_hints(sel_ctx, hints_for_select)
+
+    if chosen == "json_zstd_blob" and text_body is not None:
+        desc = fetch_arm("json_zstd_blob", result_id).structured_content or {}
+        return _maybe_inline(CallToolResult(
+            content=[TextContent(type="text", text=f"Returning compressed JSON descriptor (json_zstd_blob): {desc.get('url')}")],
+            structured_content={
+                "payload_kind": "tabular",
+                "chosen_format": "json_zstd_blob",
+                "optimization_target": sel_target.value,
+                "payload": {"kind": "descriptor", **desc},
+                "decode": {"encoding": "json_records", "transport": "http_blob", "url": desc.get("url"), "content_codec": "zstd",
+                           "uncompressed_bytes": text_raw_bytes, "bytes": len(text_body)},
+            },
+        ), lambda: text_body, len(text_body), "application/zstd")
 
     if chosen == "json":
         try:
@@ -2409,9 +2461,13 @@ def record_format_outcome(
     bytes: Optional[int] = None,
     latency_s: Optional[float] = None,
     time_to_first_rows_s: Optional[float] = None,
+    rtt_s: Optional[float] = None,
 ) -> CallToolResult:
     """
     Update server-side MAB state with an observed outcome.
+
+    `rtt_s` is a round-trip time the client measured; with FORMAT_LEARN_LINK=1 the inline rule uses the learned value
+    when FORMAT_LATENCY_RTT_MS is not set.
 
     This keeps the "one MCP round trip" property of large_result_auto intact:
     the outcome reporting is optional and typically used by benchmarking.
@@ -2432,10 +2488,12 @@ def record_format_outcome(
     record_outcome(ctx, format_used=format_used, outcome=outcome, mab_state=mab_state)
     save_mab_state(mab_state, _SERVER_MAB_STATE_PATH)
     link_estimator.observe(bytes, latency_s)
+    link_estimator.observe_rtt(rtt_s)
 
     structured = {"recorded": True}
     if link_estimator.enabled():
         structured["link_mbps_estimate"] = link_estimator.estimate_mbps()
+        structured["link_rtt_ms_estimate"] = link_estimator.estimate_rtt_ms()
     return CallToolResult(
         content=[TextContent(type="text", text="Outcome recorded to server MAB state.")],
         structured_content=structured,
@@ -3256,15 +3314,20 @@ def _grant(descriptor: Dict[str, Any], spec: "arms.ArmSpec", cfg: ResultConfig, 
 
 def _serve_table_codec_arm(cfg: ResultConfig, spec: "arms.ArmSpec") -> Response:
     table = _resolve_arrow_table(cfg)
+    headers = {"X-Benchmark-Rows": str(cfg.n_rows), "X-Benchmark-Cols": str(cfg.n_cols)}
+    media_type = spec.mime_type
     if spec.container == "parquet":
         data = arms.encode_parquet(table, spec.codec, spec.level, cfg.encoding_strategy or _get_default_encoding_strategy())
+    elif spec.container in ("json", "csv"):
+        if spec.name == "json_zstd_blob" and cfg.cached_text_body is not None:
+            data, raw_bytes = cfg.cached_text_body
+        else:
+            data, raw_bytes = arms.encode_table_text(table, spec.container, spec.codec, spec.level)
+        headers.update({"X-Uncompressed-Bytes": str(raw_bytes), "X-Payload-Container": spec.container})
+        media_type = "application/zstd"
     else:
         data = arms.encode_arrow_ipc(table, spec.codec)
-    return Response(
-        content=data,
-        media_type=spec.mime_type,
-        headers={"X-Benchmark-Rows": str(cfg.n_rows), "X-Benchmark-Cols": str(cfg.n_cols), "X-Benchmark-Bytes": str(len(data))},
-    )
+    return Response(content=data, media_type=media_type, headers={**headers, "X-Benchmark-Bytes": str(len(data))})
 
 
 def _serve_media_arm(cfg: ResultConfig, spec: "arms.ArmSpec") -> Response:
@@ -3330,6 +3393,11 @@ def list_arms() -> CallToolResult:
 def signing_public_key() -> Dict[str, Any]:
     """The Ed25519 public key (base64) that signs descriptor grants when TRANSFORM_SECURE=1; a client pins it to verify them."""
     return {"secure": security.enabled(), "public_key": security.public_key_b64() if security.enabled() else None}
+
+
+async def ping_endpoint(request) -> Response:
+    """An empty reply on the data plane, for a client to time one round trip (see client.mcp_client.measure_rtt)."""
+    return Response(status_code=204)
 
 
 @mcp.tool()
@@ -3536,8 +3604,13 @@ async def register_materialized_raw_endpoint(request) -> Response:
 # When unset, no authentication is required (backward compatible).
 
 
+def _origin() -> str:
+    """The origin written into every URL this server mints: TRANSFORM_PUBLIC_ORIGIN, the address other machines reach it at."""
+    return os.environ.get("TRANSFORM_PUBLIC_ORIGIN", "").strip().rstrip("/") or "http://localhost:8000"
+
+
 def _url(path: str) -> str:
-    return "http://localhost:8000" + security.signed(path)
+    return _origin() + security.signed(path)
 
 
 class BearerAuthMiddleware:
@@ -3737,6 +3810,7 @@ app = Starlette(
                 host="0.0.0.0",
             ),
         ),
+        Route("/ping", ping_endpoint, methods=["GET"]),
         Route("/blobs/{result_id}.parquet", parquet_blob_endpoint, methods=["GET"]),
         Route("/streams/{result_id}", parquet_stream_endpoint, methods=["GET"]),
         Route("/ipc-blobs/{result_id}.arrow", ipc_blob_endpoint, methods=["GET"]),

@@ -34,6 +34,7 @@ FORMATS: tuple[FormatName, ...] = (
     "parquet_stream",
     "arrow_ipc_blob",
     "arrow_ipc_stream",
+    "json_zstd_blob",
     "text_inline",
     "raw_blob",
     "gzip_blob",
@@ -60,6 +61,8 @@ def _applicable_formats(hints: Optional[HintsDict]) -> tuple[FormatName, ...]:
     """Arms that can carry the payload: the unstructured set when the hints describe raw bytes, the table set otherwise."""
     if hints and ("raw_bytes" in hints or "text_inline_bytes" in hints):
         return UNSTRUCTURED_FORMATS
+    if hints and "json_zstd_bytes" in hints:  # the server encoded the compressed JSON for this call, so it can be served
+        return (*TABLE_FORMATS, "json_zstd_blob")
     return TABLE_FORMATS
 
 

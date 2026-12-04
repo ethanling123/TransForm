@@ -21,18 +21,43 @@ def table(header, rows):
     return "\n".join(out + ["| " + " | ".join(map(str, r)) + " |" for r in rows])
 
 
+INLINE_SMALL = ("small 2K rows", "5K rows")  # from the five-repetition runs; larger results from the nine-repetition runs
+
+
 def inline():
+    """One row per link and result size: descriptor plus fetch, always inline, and the inline rule with a configured or learned link.
+
+    The learned column is shown for the larger results only: those runs measured the round trip on the data plane.
+    """
+    def calls(name):
+        return {r["workload"].replace("breakdown ", ""): r for r in load(name) or [] if r["strategy"].startswith("selector call")}
+
+    def cell(row, base):
+        if row is None:
+            return "-"
+        seconds = float(row["seconds"])
+        return f"{seconds:.3f} s ({seconds / base - 1:+.0%}, {'inlined' if 'inline' in row['arm'] else 'link'})"
+
     rows = []
     for prof, label in (("lan", "LAN"), ("wan", "WAN"), ("cellular", "cellular")):
-        off, on = load(f"breakdown2_{prof}_off") or load(f"breakdown_{prof}_off"), load(f"breakdown2_{prof}_on") or load(f"breakdown_{prof}_on")
-        if not (off and on):
-            continue
-        for a in (r for r in off if r["strategy"].startswith("selector call")):
-            b = next(r for r in on if r["workload"] == a["workload"] and r["strategy"] == a["strategy"])
-            t0, t1 = float(a["seconds"]), float(b["seconds"])
-            rows.append([label, a["workload"].replace("breakdown ", ""), f"{int(a['wire_bytes']) / 1e3:,.0f} KB", f"{t0:.3f} s", f"{t1:.3f} s", f"{(t1 / t0 - 1):+.0%}",
-                         "yes" if "inline" in b["arm"] else "no (over cap)"])
-    return table(["link", "result", "wire", "descriptor + fetch", "inline in _meta", "change", "inlined"], rows)
+        for prefix in ("inline", "inline_large"):
+            runs = {tag: calls(f"{prefix}_{prof}_{tag}") for tag in ("off", "always", "configured", "learned")}
+            for result, off in runs["off"].items():
+                if (result in INLINE_SMALL) != (prefix == "inline"):
+                    continue
+                base = float(off["seconds"])
+                rows.append([label, result, f"{int(off['wire_bytes']) / 1e3:,.0f} KB", f"{base:.3f} s", cell(runs["always"].get(result), base),
+                             cell(runs["configured"].get(result), base), cell(runs["learned"].get(result), base) if prefix == "inline_large" else "-"])
+    return table(["link", "result", "wire", "descriptor + fetch", "always inline", "rule, link configured", "rule, link learned"], rows)
+
+
+def inline_learned():
+    rows = []
+    for prof, label in (("lan", "LAN (2 ms, 1000 Mbit/s)"), ("wan", "WAN (80 ms, 50 Mbit/s)"), ("cellular", "cellular (160 ms, 10 Mbit/s)")):
+        found = {r["strategy"].split(" = ")[0]: r["strategy"].split(" = ")[1] for r in load(f"inline_large_{prof}_learned") or [] if r["workload"] == "learned link"}
+        if found:
+            rows.append([label, found.get("server rtt estimate", "-"), found.get("server estimate", "-")])
+    return table(["link (true round trip, configured rate)", "learned round trip", "learned throughput"], rows)
 
 
 def ranges():
@@ -76,7 +101,8 @@ def conditional():
 
 def main():
     text = "\n".join(["# Data-plane experiments in the two-container network", "",
-                      "#### Inline bytes in the tool result against descriptor plus fetch (median of five, uploaded table as Parquet or Arrow)", "", inline(), "",
+                      "#### Inline bytes in the tool result against descriptor plus fetch (medians, uploaded table as Parquet or Arrow; change against descriptor plus fetch)", "", inline(), "",
+                      "#### What the server learned about each link from client reports (round trip measured on the data plane)", "", inline_learned(), "",
                       "#### One 8 MB payload over one connection or several byte ranges", "", ranges(), "",
                       "#### Selector choices when the server learns the link speed from client reports", "", learned(), "",
                       "#### Fetching an unchanged 4.5 MB result again (synthetic)", "", conditional(), ""])

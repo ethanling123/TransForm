@@ -13,9 +13,10 @@ stop_servers() {
 
 # start_python_server <log-name> [VAR=value ...]   (port 8000, snappy Parquet, uncompressed Arrow unless overridden)
 # The long keep-alive timeout stops the server closing a connection while a slow emulated link is still delivering a response.
+# Compressed JSON is off unless a script passes FORMAT_TEXT_ARMS=1, so the sweeps that predate the arm reproduce.
 start_python_server() {
   local log=$1; shift
-  (cd results/scratch && env PARQUET_COMPRESSION=snappy ARROW_IPC_COMPRESSION=none TRANSFORM_SCRATCH_DIR=$PWD "$@" \
+  (cd results/scratch && env PARQUET_COMPRESSION=snappy ARROW_IPC_COMPRESSION=none FORMAT_TEXT_ARMS=0 TRANSFORM_SCRATCH_DIR=$PWD "$@" \
     nohup ../../python-server/.venv/bin/uvicorn server_app:app --app-dir ../../python-server \
     --host 127.0.0.1 --port 8000 --timeout-keep-alive 600 > ../logs/$log.log 2>&1 &)
   sleep 12

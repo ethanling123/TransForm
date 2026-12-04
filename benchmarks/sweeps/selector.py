@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 
-from client.mcp_client import call_bird_query_run_inline, connect, fetch_blob, fetch_stream_chunks
+from client.mcp_client import call_bird_query_run_inline, connect, fetch_blob, fetch_json_zstd, fetch_stream_chunks
 
 
 def _via(url: str, port: int) -> str:
@@ -41,6 +41,9 @@ async def run_query(session, client, port: int, q, target: str):
     if decode["transport"] == "inline":
         records = payload["records"]
         nbytes = len(json.dumps(records, separators=(",", ":")).encode())
+        n_rows = len(records)
+    elif fmt == "json_zstd_blob":
+        nbytes, records = await fetch_json_zstd(client, _via(decode["url"], port))
         n_rows = len(records)
     elif decode["transport"] == "http_blob":
         data = await fetch_blob(client, _via(decode["url"], port))

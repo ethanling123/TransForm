@@ -8,11 +8,13 @@ This module does not import ``server_app``; the server calls into it.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
+import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
 from codec_selector import select_encoding_params
@@ -35,7 +37,7 @@ class ArmSpec:
 
     @property
     def mime_type(self) -> str:
-        return {"parquet": PARQUET_MIME, "arrow_ipc": ARROW_MIME, "json": JSON_MIME}.get(self.container, "application/octet-stream")
+        return {"parquet": PARQUET_MIME, "arrow_ipc": ARROW_MIME, "json": JSON_MIME, "csv": "text/csv"}.get(self.container, "application/octet-stream")
 
     def describe(self) -> Dict[str, Any]:
         return {"name": self.name, "modality": self.modality, "container": self.container, "transport": self.transport,
@@ -96,6 +98,21 @@ def encode_arrow_ipc(table: pa.Table, codec: str) -> bytes:
     with pa.ipc.new_file(buf, table.schema, options=options) as writer:
         writer.write_table(table)
     return buf.getvalue().to_pybytes()
+
+
+def table_text(table: pa.Table, container: str) -> bytes:
+    """The table as text: JSON records (as the json arm sends them) or CSV with a header row."""
+    if container == "json":
+        return json.dumps(table.to_pylist(), default=str).encode("utf-8")
+    buf = BytesIO()
+    pacsv.write_csv(table, buf)
+    return buf.getvalue()
+
+
+def encode_table_text(table: pa.Table, container: str, codec: str, level: Optional[int]) -> Tuple[bytes, int]:
+    """(compressed text, its uncompressed size): what a client needs to undo the codec in one call."""
+    raw = table_text(table, container)
+    return pa.Codec(codec, compression_level=level).compress(raw, asbytes=True), len(raw)
 
 
 # Model-aware arms. Both are opt-in (selectable=False) and lossy for the original file: they hand a model the input it
@@ -180,6 +197,11 @@ for _spec in (
     ArmSpec("parquet_zstd9_blob", "table", "parquet", "blob", codec="zstd", level=9, selectable=False),
     ArmSpec("arrow_ipc_lz4_blob", "table", "arrow_ipc", "blob", codec="lz4", selectable=False),
     ArmSpec("arrow_ipc_zstd_blob", "table", "arrow_ipc", "blob", codec="zstd", selectable=False),
+    # Compressed text for tables. Small results are where Parquet and Arrow lose to it: their per-file overhead outweighs the
+    # rows. JSON keeps what the json arm sends; CSV drops types and the null/empty distinction, so it is marked lossy.
+    # json_zstd_blob is a selector candidate when the server passes its size as a hint (unless FORMAT_TEXT_ARMS=0).
+    ArmSpec("json_zstd_blob", "table", "json", "blob", codec="zstd", level=3),
+    ArmSpec("csv_zstd_blob", "table", "csv", "blob", codec="zstd", level=3, lossless=False, selectable=False),
     ArmSpec("image_fit_blob", "unstructured", "raw", "blob", codec="png-fit-to-model", lossless=False, selectable=False),
     ArmSpec("audio_16k_blob", "unstructured", "raw", "blob", codec="wav-16k-mono", lossless=False, selectable=False),
 ):
