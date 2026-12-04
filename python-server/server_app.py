@@ -74,6 +74,7 @@ from mcp.types import CallToolResult, TextContent  # type: ignore  # noqa: E402
 
 import arms  # noqa: E402
 import cost_model  # noqa: E402
+import generic_result  # noqa: E402
 import link_estimator  # noqa: E402
 import size_predictor  # noqa: E402
 import security  # noqa: E402
@@ -3644,6 +3645,138 @@ async def register_materialized_raw_endpoint(request) -> Response:
         media_type="application/json",
         status_code=201,
     )
+
+
+# ----- Generic results: text and JSON values that are not flat tables ------------------------------------------------
+
+
+def _generic_extract_mode() -> str:
+    """FORMAT_GENERIC_EXTRACT: off by default (on recorded tool results the split is smaller for 0.3% of the results it
+    applies to); `smaller` splits a record array out of a JSON result only when that sends fewer bytes than the whole
+    result compressed, `always` whenever the split is exact."""
+    mode = os.environ.get("FORMAT_GENERIC_EXTRACT", "").strip().lower()
+    return mode if mode in ("smaller", "always") else "off"
+
+
+def _split_is_smaller(split: "generic_result.Extraction", raw: bytes) -> bool:
+    """Whether the envelope plus the array in its smallest table arm is fewer bytes than the whole result in its smallest
+    codec arm. On recorded tool results it rarely is: their tables are small and compress about as well as text."""
+    sizes = [len(_encode_parquet(split.table, _get_default_compression(), _get_default_encoding_strategy())),
+             len(_encode_arrow_ipc_file(split.table, _get_default_arrow_ipc_compression()))]
+    if _text_arms_enabled() and split.array_bytes <= _text_arms_max_json_bytes():
+        sizes.append(len(arms.encode_table_text(split.table, "json", "zstd", 3)[0]))
+    whole = min(len(_compress_raw(raw, codec, level)) for codec, level, _, _ in RAW_BYTE_CODECS.values())
+    return split.envelope_bytes + min(sizes) < whole
+
+
+def _register_raw_bytes(data: bytes, mime: str) -> str:
+    MATERIALIZED_RAW_DIR.mkdir(parents=True, exist_ok=True)
+    result_id = str(uuid.uuid4())
+    path = MATERIALIZED_RAW_DIR / f"{result_id}.bin"
+    path.write_bytes(data)
+    RESULT_REGISTRY[result_id] = ResultConfig(n_rows=0, n_cols=0, payload_kind="unstructured", raw_path=path,
+                                              raw_mime_type=mime, raw_charset="utf-8")
+    return result_id
+
+
+def _register_arrow_table(table: pa.Table) -> str:
+    MATERIALIZED_DIR.mkdir(parents=True, exist_ok=True)
+    result_id = str(uuid.uuid4())
+    path = MATERIALIZED_DIR / f"{result_id}.parquet"
+    pq.write_table(table, path)
+    cfg = ResultConfig(n_rows=table.num_rows, n_cols=table.num_columns, payload_kind="tabular", materialized_path=path)
+    try:
+        _populate_materialized_caches(cfg, result_id=result_id, df=table.to_pandas(), table=table)
+    except Exception:
+        cfg.cached_hints = None
+    RESULT_REGISTRY[result_id] = cfg
+    return result_id
+
+
+def deliver_result(
+    value: Any,
+    optimization_target: Optional[str] = None,
+    prefer_streaming: bool = False,
+    use_mab: bool = False,
+    result_id: Optional[str] = None,
+) -> CallToolResult:
+    """
+    Send whatever a tool returns through the selector: a str (text) or any JSON-serialisable value.
+
+    At most FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES (4,096) it stays inline. Above that, a JSON result that is mostly one
+    array of flat records can have the array sent through the table arms (Parquet, Arrow IPC, compressed JSON) and the
+    rest inline in `generic.envelope`, when putting the array back at `generic.pointer` gives the result back exactly
+    and, unless FORMAT_GENERIC_EXTRACT=always, the split is fewer bytes than the whole result compressed. Everything
+    else is registered as bytes and goes through the unstructured arms. The structured content is that of
+    `large_result_auto` for the part that went through the selector, plus `generic`, which says how to rebuild the
+    result. Pass `result_id` when the bytes are already registered.
+    """
+    cutoff = _json_obvious_winner_bytes()
+    mode = _generic_extract_mode()
+    found = generic_result.inspect(value, cutoff, extracting=mode != "off")
+    info: Dict[str, Any] = {"kind": found.kind, "shape": found.shape, "bytes": len(found.raw)}
+    if len(found.raw) <= cutoff:
+        as_text = found.kind == "text"
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Returning inline {'text' if as_text else 'JSON'} ({len(found.raw)} bytes).")],
+            structured_content={
+                "payload_kind": "unstructured",
+                "chosen_format": "text_inline" if as_text else "json",
+                "payload": security.wrap_text(value, "a tool result") if as_text else security.wrap_records(value, "a tool result"),
+                "decode": {"encoding": "text" if as_text else "json", "transport": "inline"},
+                "generic": info,
+            },
+        )
+
+    def with_info(result: CallToolResult, generic: Dict[str, Any]) -> CallToolResult:
+        return CallToolResult(content=result.content, structured_content={**(result.structured_content or {}), "generic": generic},
+                              _meta=result.meta)
+
+    split = found.extraction
+    if split is not None and (mode == "always" or _split_is_smaller(split, found.raw)):
+        part = large_result_auto(0, 0, result_id=_register_arrow_table(split.table), optimization_target=optimization_target,
+                                 prefer_streaming=prefer_streaming, use_mab=use_mab)
+        # The inline json arm builds its records with pandas, where a null in a float column becomes NaN: send the result whole.
+        if (part.structured_content or {}).get("chosen_format") != "json":
+            return with_info(part, {
+                **info, "kind": "json_records", "pointer": split.pointer, "rows": split.table.num_rows,
+                "envelope": security.wrap_records(split.envelope, "a tool result"), "text_style": split.style,
+                "array_bytes": split.array_bytes, "envelope_bytes": split.envelope_bytes,
+            })
+    if result_id is None:
+        result_id = _register_raw_bytes(found.raw, "text/plain" if found.kind == "text" else "application/json")
+    whole = large_result_auto(0, 0, result_id=result_id, optimization_target=optimization_target,
+                              prefer_streaming=prefer_streaming, use_mab=use_mab)
+    return with_info(whole, info)
+
+
+@mcp.tool()
+def generic_result_auto(
+    result_id: str,
+    optimization_target: Optional[str] = None,
+    prefer_streaming: bool = False,
+    use_mab: bool = False,
+) -> CallToolResult:
+    """
+    `deliver_result` for a payload registered with POST /materialized-raw: `application/json` is delivered as the JSON value
+    it holds, `text/*` as that exact text (split only when the text is JSON that can be rebuilt byte for byte). Other
+    types, and bytes that do not decode, go to `large_result_auto` unchanged.
+    """
+    cfg = RESULT_REGISTRY.get(result_id)
+    if cfg is None or cfg.payload_kind != "unstructured" or cfg.raw_path is None:
+        raise ValueError(f"result_id is not a registered raw payload: {result_id}")
+    mime = (cfg.raw_mime_type or "").lower()
+    text = None
+    if (mime == "application/json" or mime.startswith("text/")) and (cfg.raw_charset or "utf-8").lower().replace("-", "") == "utf8":
+        try:
+            text = cfg.raw_path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+    if text is None:
+        return large_result_auto(0, 0, result_id=result_id, optimization_target=optimization_target,
+                                 prefer_streaming=prefer_streaming, use_mab=use_mab)
+    parsed = generic_result.parse(text) if mime == "application/json" else None
+    return deliver_result(text if parsed is None else parsed, optimization_target, prefer_streaming, use_mab, result_id=result_id)
 
 # ----- Authentication (API key / Bearer token) -----------------------------------
 # When MCP_API_KEY is set, all requests must include: Authorization: Bearer <MCP_API_KEY>

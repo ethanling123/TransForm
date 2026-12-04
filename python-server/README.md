@@ -42,6 +42,7 @@ MCP endpoint: `http://localhost:8000/mcp/mcp`. The client and sweep scripts are 
 | `FORMAT_TEXT_ARMS` | on | zstd-compressed JSON (`json_zstd_blob`) is a selector candidate for tables in `large_result_auto` and `bird_query_run_inline`, scored with Parquet and Arrow for `min_bytes` and `min_latency`; `0` removes it. Clients decode it with `decode.content_codec` and `decode.uncompressed_bytes` |
 | `FORMAT_HINTS_SAMPLE_ROWS` | `0` (off) | a table with more rows than this is sized for the selector from a sample of this many rows (`size_predictor.py`) instead of encoding every arm in full; only the arm that is fetched is then encoded. `2000` is the measured setting |
 | `FORMAT_TEXT_ARMS_MAX_JSON_BYTES` | `1000000` | tables whose JSON is larger than this (or at most `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES`, which go inline) are not encoded as compressed JSON |
+| `FORMAT_GENERIC_EXTRACT` | off | for text and JSON results sent with `deliver_result` / `generic_result_auto`: `smaller` sends an embedded array of flat records through the table arms only when that is fewer bytes than the whole result compressed, `always` whenever the split is exact (see "Generic results") |
 | `FORMAT_SELECT_TARGET` | `min_latency` | `min_bytes`, `min_latency` or `min_time_to_first_rows` |
 | `FORMAT_LATENCY_NETWORK_MBPS` | `0` | link rate the latency target assumes; at 0 it falls back to bytes |
 | `SQLITE_QUERY_TIMEOUT_S` | `30` | queries slower than this are interrupted |
@@ -69,6 +70,33 @@ uncompressed size. A client decompresses with the codec and the size, for exampl
 Payloads over 1 MB are sampled first: if the first 256 KB barely compresses (PNG, JPEG, Opus, zip), the codec arms are
 left out of the hints and `raw_blob` wins, instead of compressing something that will not shrink. These arms exist only
 in the Python server; the Java server has `text_inline`, `raw_blob` and `gzip_blob` only.
+
+## Generic results (text and nested JSON)
+
+`deliver_result(value)` in `server_app.py` sends whatever a tool returns through the selector: a `str` is a text result,
+anything else a JSON value. The tool `generic_result_auto(result_id)` does the same for a payload registered with
+`POST /materialized-raw`: `application/json` is delivered as the value it holds, `text/*` as that exact text, and other
+types go to `large_result_auto` unchanged. No arm is added; the logic is in `generic_result.py`.
+
+- At most `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES` (4,096): inline, `chosen_format` `text_inline` or `json`.
+- Larger: the bytes are registered (`text/plain` or `application/json`) and go through the unstructured arms above.
+- Off by default, because on recorded tool results it is almost never smaller: a JSON result that holds one array of flat
+  records (the value itself, or the largest array one level down) can instead have the array sent through the table arms (`json_zstd_blob`, `parquet_blob`, `arrow_ipc_blob`, the streams) with the
+  rest inline. This needs the array over the cutoff, the rest (the envelope) at most the cutoff, and an exact round trip:
+  the same keys in the same order in every record, scalar values only, and columns that Arrow and pandas give back
+  unchanged (integers next to floats or next to nulls are refused). A text result is only split when one of six
+  `json.dumps` styles rebuilds it byte for byte. With `FORMAT_GENERIC_EXTRACT=smaller` the split is used only
+  when the envelope plus the smallest table arm is fewer bytes than the whole result in its smallest codec arm.
+
+The structured content is that of `large_result_auto` for the part that went through the selector, plus `generic`:
+`kind` (`text`, `json` or `json_records`), `shape` (the census shapes), `bytes`, and for `json_records` the `pointer`
+(JSON Pointer of the array: `""` for the whole value, `/items` for a key), the `envelope` (the value with the array
+replaced by `[]`), `rows` and `text_style` (the `json.dumps` arguments that rebuild a text result, else null).
+`client.mcp_client.fetch_generic_result` fetches, decodes and reassembles any of these into the text or value.
+
+Measured on recorded tool results (`benchmarks/analysis/generic_arm.py`), the split almost never beats compressing the
+whole result, because the tables are small and their smallest arm is compressed JSON; sending text and JSON over the
+cutoff through the codec arms is where the bytes are saved. Python server only.
 
 ## Arm registry
 

@@ -356,6 +356,10 @@ async def call_large_result_auto(
     data = result.structuredContent or {}
     if not isinstance(data, dict):
         raise RuntimeError(f"Unexpected structured_content from large_result_auto: {data}")
+    return _with_inline_bytes(result, data)
+
+
+def _with_inline_bytes(result: Any, data: Dict[str, Any]) -> Dict[str, Any]:
     inline = (getattr(result, "meta", None) or {}).get("transform/inline")
     if inline:  # the server sent the bytes in _meta instead of behind a URL (FORMAT_INLINE_MAX_BYTES)
         payload = base64.b64decode(inline["data"])
@@ -363,6 +367,28 @@ async def call_large_result_auto(
             raise RuntimeError("inline payload failed its sha256 check")
         data = {**data, "inline_bytes": payload}
     return data
+
+
+async def call_generic_result_auto(
+    session: ClientSession,
+    result_id: str,
+    *,
+    optimization_target: Optional[str] = None,
+    prefer_streaming: bool = False,
+    use_mab: bool = False,
+) -> Dict[str, Any]:
+    """
+    Call generic_result_auto for a payload registered with register_materialized_raw (text or JSON).
+    Returns the large_result_auto shape plus `generic`; fetch_generic_result turns it back into the text or value.
+    """
+    args: Dict[str, Any] = {"result_id": result_id, "prefer_streaming": prefer_streaming, "use_mab": use_mab}
+    if optimization_target is not None:
+        args["optimization_target"] = optimization_target
+    result = await session.call_tool("generic_result_auto", arguments=args)
+    data = result.structuredContent or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Unexpected structured_content from generic_result_auto: {data}")
+    return _with_inline_bytes(result, data)
 
 
 async def call_describe_and_fetch_result(
@@ -600,6 +626,80 @@ async def fetch_json_zstd(client: httpx.AsyncClient, url: str) -> tuple:
     resp = await client.get(url)
     resp.raise_for_status()
     return len(resp.content), decode_json_zstd(resp.content, resp.headers["x-uncompressed-bytes"])
+
+
+async def _selected_bytes(client: httpx.AsyncClient, data: Dict[str, Any]) -> bytes:
+    """The body of a blob arm: the bytes the server sent in `_meta`, or what its URL returns."""
+    body = data.get("inline_bytes")
+    if body is None:
+        return await fetch_blob(client, data["decode"]["url"])
+    if data["decode"].get("content_encoding") == "gzip":  # over HTTP the client library undoes this one
+        import gzip
+
+        return gzip.decompress(body)
+    return body
+
+
+async def _selected_records(client: httpx.AsyncClient, data: Dict[str, Any]) -> list:
+    """Rows of a table the selector sent, whichever table arm it chose."""
+    from io import BytesIO
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from client.verify import open_payload
+
+    decode = data["decode"]
+    if decode["transport"] == "inline":
+        return open_payload(data["payload"])
+
+    def read(body: bytes) -> "pa.Table":
+        return pq.read_table(BytesIO(body)) if decode["encoding"] == "parquet" else pa.ipc.open_file(BytesIO(body)).read_all()
+
+    if decode["transport"] == "http_length_prefixed_stream":
+        return pa.concat_tables([read(chunk) async for chunk in fetch_stream_chunks(client, decode["url"])]).to_pylist()
+    body = await _selected_bytes(client, data)
+    if decode["encoding"] == "json_records":
+        return decode_json_zstd(body, decode["uncompressed_bytes"])
+    return read(body).to_pylist()
+
+
+def assemble_generic(generic: Dict[str, Any], records: list) -> Any:
+    """The result a `json_records` response stands for: the extracted records put back into the envelope at `pointer`,
+    serialised with `text_style` when the tool returned text."""
+    import json
+
+    from client.verify import open_payload
+
+    pointer = generic["pointer"]
+    if pointer == "":
+        value: Any = records
+    else:
+        key = pointer[1:].replace("~1", "/").replace("~0", "~")
+        value = {k: (records if k == key else v) for k, v in open_payload(generic["envelope"]).items()}
+    style = generic.get("text_style")
+    return value if style is None else json.dumps(value, **style)
+
+
+async def fetch_generic_result(client: httpx.AsyncClient, data: Dict[str, Any]) -> Any:
+    """The text (str) or JSON value behind a generic_result_auto / deliver_result response, fetching what is not inline."""
+    import json
+
+    import pyarrow as pa
+
+    from client.verify import open_payload
+
+    generic, decode = data["generic"], data["decode"]
+    if generic["kind"] == "json_records":
+        return assemble_generic(generic, await _selected_records(client, data))
+    if decode["transport"] == "inline":
+        inline = open_payload(data["payload"])
+        return json.loads(inline) if generic["kind"] == "json" and data["payload"]["kind"] == "text" else inline
+    body = await _selected_bytes(client, data)
+    if decode.get("codec"):
+        body = pa.Codec(decode["codec"]).decompress(body, decompressed_size=int(decode["uncompressed_bytes"]), asbytes=True)
+    text = body.decode("utf-8")
+    return text if generic["kind"] == "text" else json.loads(text)
 
 
 async def fetch_stream_chunks(

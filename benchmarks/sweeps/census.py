@@ -41,6 +41,7 @@ import tiktoken
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python-server"))
 import arms  # noqa: E402
+from generic_result import classify  # noqa: E402  (the server's classifier, so the shapes have one definition)
 
 DATASET = "Agent-Ark/Toucan-1.5M"
 CONFIGS = ("Kimi-K2", "OSS", "Qwen3")
@@ -53,41 +54,6 @@ FIELDS = ["config", "offset", "uuid", "subset", "server", "category", "tool", "b
 ERROR_STARTS = ("error", "mcp error", "failed", "an error", "exception", "traceback")
 CUT_ENDINGS = ("...", "…", "truncated]", "truncated)", "truncated")
 MIN_CARRIED_CHARS = 16  # shorter argument strings match earlier results by chance
-
-
-def records_in(value) -> list | None:
-    """The list of objects a JSON value is mostly made of: the value itself, or the largest list of objects one level down."""
-    if isinstance(value, list):
-        return value if value and all(isinstance(v, dict) for v in value) else None
-    if isinstance(value, dict):
-        lists = [v for v in value.values() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v)]
-        return max(lists, key=len) if lists else None
-    return None
-
-
-def classify(text: str) -> tuple:
-    """(shape, rows, cols, records). Shapes: json_table (objects whose values are all scalars), json_records (objects with nested
-    values), json_object, json_other, markdown_table, text, empty. records is the row list for json_table only."""
-    stripped = text.strip()
-    if not stripped:
-        return "empty", 0, 0, None
-    if stripped[0] in "[{":
-        try:
-            value = json.loads(stripped)
-        except ValueError:
-            value = None
-        if value is not None:
-            records = records_in(value)
-            if records:
-                cols = len({key for record in records for key in record})
-                flat = all(not isinstance(v, (dict, list)) for record in records for v in record.values())
-                return ("json_table" if flat else "json_records"), len(records), cols, (records if flat else None)
-            return ("json_object" if isinstance(value, dict) else "json_other"), 0, 0, None
-    lines = stripped.splitlines()
-    table_lines = [line for line in lines if line.lstrip().startswith("|")]
-    if len(table_lines) >= 3 and any(set(line.strip()) <= set("|-: ") for line in table_lines):
-        return "markdown_table", len(table_lines) - 2, table_lines[0].count("|") - 1, None
-    return "text", 0, 0, None
 
 
 def table_sizes(records: list) -> dict:
