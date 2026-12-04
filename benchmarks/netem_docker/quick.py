@@ -132,7 +132,8 @@ async def main():
     parser.add_argument("--large", action="store_true", help="with --breakdown: results of 10K to 80K rows (up to about 2 MB)")
     parser.add_argument("--tables", action="store_true", help="only time the selector on three larger uploaded tables")
     parser.add_argument("--sizing", action="store_true", help="fresh uploads of larger tables: registration, then selector call and fetch")
-    parser.add_argument("--text-arm",action="store_true", help="mid-sized tables: every arm including compressed JSON, then the selector")
+    parser.add_argument("--text-arm", action="store_true", help="mid-sized tables: every arm including compressed JSON, then the selector")
+    parser.add_argument("--rows", default="100,400,1600,6400", help="with --text-arm: table sizes in rows")
     args = parser.parse_args()
     profile = os.environ.get("PROFILE", "unshaped")
     rows = []
@@ -163,7 +164,7 @@ async def main():
                 await report_link(session, client, record)
             await breakdown(session, client, record, args.large, max(5, args.reps))
             return _write(args.out, rows)
-        if args.learn:
+        if args.learn and not args.text_arm:
             await learn_link(session, client, record)
             return _write(args.out, rows)
         if args.conditional:
@@ -179,7 +180,9 @@ async def main():
             await sizing_experiment(session, client, record, args.reps)
             return _write(args.out, rows)
         if args.text_arm:
-            await text_arm_experiment(session, client, record, args.reps)
+            if args.learn:
+                await report_link(session, client, record)
+            await text_arm_experiment(session, client, record, args.reps, [int(n) for n in args.rows.split(",")])
             return _write(args.out, rows)
         up = await register_materialized(client, _parquet(uploaded_table(UPLOADED_ROWS)))
         for workload, rid, n_rows, n_cols in ((f"generated {SYNTHETIC_ROWS}x10", None, SYNTHETIC_ROWS, 10),
@@ -332,10 +335,10 @@ async def sizing_experiment(session, client, record, reps):
         record(f"sizing {label}", "selector call + fetch", selects[-1][2], selects[-1][0], statistics.median(r[1] for r in selects[1:]))
 
 
-async def text_arm_experiment(session, client, record, reps):
+async def text_arm_experiment(session, client, record, reps, sizes=(100, 400, 1600, 6400)):
     """Tables between the inline cutoff and 1 MB of JSON, where compressed JSON competes: each arm forced (tool call, fetch
     and decode), then the selector under both targets. Needs FORMAT_TEXT_ARMS=1 on the server."""
-    for n in (100, 400, 1600, 6400):
+    for n in sizes:
         up = await register_materialized(client, _parquet(uploaded_table(n)))
         rid = up["result_id"]
 

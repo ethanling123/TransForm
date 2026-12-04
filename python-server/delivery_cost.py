@@ -1,0 +1,127 @@
+"""One cost model for how a table reaches the client (experimental, off unless FORMAT_DELIVERY_COST=1).
+
+The selector used to decide in three places: a fixed byte cutoff below which a table goes inline as JSON, a comparison of
+blob sizes (or transfer plus decode times) above it, and a separate rule for putting a chosen blob in the tool result's
+`_meta`. Here every way of delivering the table is one option with the same three numbers, and the target picks the least:
+
+    transport     what it costs
+    inline        JSON records in the tool result: no extra round trip, the JSON crosses the link and is built and parsed
+    inline_meta   a blob arm base64-encoded in `_meta`: no extra round trip, a third more bytes
+    link          a descriptor, then one request for the blob: one round trip, the blob's bytes
+    stream        a descriptor, then chunks: one round trip to the first chunk, the rest behind it
+
+min_latency takes the least time to the whole table, min_time_to_first_rows the least time to the first rows, and
+min_bytes the fewest bytes on the wire, where a link pays for its descriptor and request. Round-trip time and link speed
+come from the configuration or from what clients reported (link_estimator); without both, the time targets fall back to the
+old rules.
+
+This module does not import ``server_app``; the server calls into it.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+from format_selector import OptimizationTarget, _decode_ns_per_byte
+
+BASE64 = 4.0 / 3.0
+# Bytes besides the payload (estimates): a blob arm's descriptor in the tool result, which an inline blob still carries;
+# the GET and the response headers of a link; the `_meta` wrapper with its digest.
+DESCRIPTOR_BYTES = 500
+LINK_OVERHEAD_BYTES = DESCRIPTOR_BYTES + 300
+META_OVERHEAD_BYTES = DESCRIPTOR_BYTES + 150
+# Building, framing and parsing an inline payload, per byte on the wire, on top of its transfer. From the shaped-link
+# testbed: 840 KB of JSON records took 130 ms longer than a link on a LAN, and a base64 blob in `_meta` stopped beating a
+# link near 500 KB there. JSON records cost far more per byte than a base64 string.
+INLINE_JSON_NS_PER_BYTE = 150.0
+INLINE_META_NS_PER_BYTE = 1.0
+BLOBS = (("json_zstd_blob", "json_zstd_bytes"), ("parquet_blob", "parquet_bytes"), ("arrow_ipc_blob", "arrow_ipc_bytes"))
+STREAMS = (("parquet_stream", "parquet_stream_first_chunk_bytes", "parquet_bytes", "parquet_blob"),
+           ("arrow_ipc_stream", "arrow_ipc_stream_first_chunk_bytes", "arrow_ipc_bytes", "arrow_ipc_blob"))
+RANK = {"inline": 0, "inline_meta": 1, "link": 2, "stream": 3}
+
+
+def enabled() -> bool:
+    return os.environ.get("FORMAT_DELIVERY_COST", "").strip().lower() in ("1", "true", "yes")
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return default
+
+
+def inline_max_bytes() -> int:
+    """FORMAT_DELIVERY_INLINE_MAX_BYTES: no inline option may put more than this in a tool result (default 1 MB)."""
+    return int(_env_float("FORMAT_DELIVERY_INLINE_MAX_BYTES", 1_000_000))
+
+
+@dataclass(frozen=True)
+class Option:
+    arm: str
+    transport: str  # inline | inline_meta | link | stream
+    wire_bytes: int  # everything this option puts on the wire for the table
+    total_s: float  # until the whole table is decoded
+    first_rows_s: float  # until the first rows are decoded
+
+
+def _decode_s(arm: str, encoded_bytes: int, json_bytes: int) -> float:
+    if arm == "json_zstd_blob":  # the client parses the whole JSON after decompressing
+        return json_bytes * _decode_ns_per_byte("json") / 1e9
+    return encoded_bytes * _decode_ns_per_byte(arm) / 1e9
+
+
+def options(hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -> List[Option]:
+    """Every way to deliver the table the hints describe. Times are 0 when the link is unknown (mbps or rtt_s not positive)."""
+    timed = mbps > 0 and rtt_s > 0
+    tx = (lambda b: b * 8.0 / (mbps * 1e6)) if timed else (lambda b: 0.0)
+    rtt = rtt_s if timed else 0.0
+    cap = inline_max_bytes()
+    json_bytes = int(hints["json_bytes"])
+    encode_s = hints.get("encode_s") or {}
+    json_ns = _env_float("FORMAT_DELIVERY_INLINE_JSON_NS_PER_BYTE", INLINE_JSON_NS_PER_BYTE)
+    meta_ns = _env_float("FORMAT_DELIVERY_INLINE_META_NS_PER_BYTE", INLINE_META_NS_PER_BYTE)
+
+    out: List[Option] = []
+    if json_bytes <= cap:
+        seconds = tx(json_bytes) + json_bytes * json_ns / 1e9
+        out.append(Option("json", "inline", json_bytes, seconds, seconds))
+    for arm, key in BLOBS:
+        if hints.get(key) is None:
+            continue
+        size = int(hints[key])
+        work = _decode_s(arm, size, json_bytes) + float(encode_s.get(arm, 0.0))
+        seconds = rtt + tx(size + LINK_OVERHEAD_BYTES) + work
+        out.append(Option(arm, "link", size + LINK_OVERHEAD_BYTES, seconds, seconds))
+        inline_size = int(size * BASE64) + META_OVERHEAD_BYTES
+        if inline_size <= cap:
+            seconds = tx(inline_size) + inline_size * meta_ns / 1e9 + work
+            out.append(Option(arm, "inline_meta", inline_size, seconds, seconds))
+    chunk_rows = int(hints.get("stream_chunk_rows") or 0)
+    for arm, first_key, blob_key, blob in STREAMS:
+        if hints.get(first_key) is None or hints.get(blob_key) is None or not 0 < chunk_rows < n_rows:
+            continue  # a table of one chunk is the blob
+        first = int(hints[first_key])
+        whole = max(int(hints[blob_key]), int(first * n_rows / chunk_rows))
+        work = float(encode_s.get(blob, 0.0))
+        out.append(Option(arm, "stream", whole + LINK_OVERHEAD_BYTES,
+                          rtt + tx(whole + LINK_OVERHEAD_BYTES) + _decode_s(blob, whole, json_bytes) + work,
+                          rtt + tx(first + LINK_OVERHEAD_BYTES) + _decode_s(blob, first, json_bytes) + work * chunk_rows / n_rows))
+    return out
+
+
+def choose(target: OptimizationTarget, hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -> Optional[Option]:
+    """The cheapest option for the target, or None when a time target has no link to price (the caller keeps the old rules)."""
+    if target != OptimizationTarget.MIN_BYTES and not (mbps > 0 and rtt_s > 0):
+        return None
+    candidates = options(hints, mbps, rtt_s, n_rows)
+    if target == OptimizationTarget.MIN_BYTES:
+        key = lambda o: (o.wire_bytes, RANK[o.transport])
+    elif target == OptimizationTarget.MIN_TIME_TO_FIRST_ROWS:
+        key = lambda o: (o.first_rows_s, o.total_s, RANK[o.transport])
+    else:
+        key = lambda o: (o.total_s, RANK[o.transport])
+    return min(candidates, key=key) if candidates else None

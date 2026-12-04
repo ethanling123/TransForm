@@ -17,6 +17,7 @@ services:
       FORMAT_INLINE_MAX_BYTES: ${FORMAT_INLINE_MAX_BYTES:-}
       FORMAT_TEXT_ARMS: ${FORMAT_TEXT_ARMS:-0}
       FORMAT_HINTS_SAMPLE_ROWS: ${FORMAT_HINTS_SAMPLE_ROWS:-0}
+      FORMAT_DELIVERY_COST: ${FORMAT_DELIVERY_COST:-}
       PARQUET_ENCODING_STRATEGY: data_driven
     working_dir: /scratch
     tmpfs: [/scratch]
@@ -37,7 +38,8 @@ services:
       NETEM_LOSS_PCT: ${NETEM_LOSS_PCT:-}
       PROFILE: ${PROFILE:-unshaped}
       QUICK_ARGS: ${QUICK_ARGS:-}
+      SOCAT_OPTS: ${SOCAT_OPTS-,nodelay}  # without TCP_NODELAY the forwarder stalls every small request about 44 ms (delayed ACK)
       PYTHONPATH: /app
     volumes:
       - ../../results/netem_docker:/out
-    command: ["sh", "-c", "socat TCP-LISTEN:8000,bind=127.0.0.1,fork,reuseaddr TCP:server:8000 & sleep 1 && exec /opt/client/bin/python -m benchmarks.netem_docker.quick --out /out/$$PROFILE.csv $$QUICK_ARGS"]
+    command: ["sh", "-c", "socat TCP-LISTEN:8000,bind=127.0.0.1,fork,reuseaddr$$SOCAT_OPTS TCP:server:8000$$SOCAT_OPTS & sleep 1 && exec /opt/client/bin/python -m benchmarks.netem_docker.quick --out /out/$$PROFILE.csv $$QUICK_ARGS"]

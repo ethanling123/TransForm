@@ -74,6 +74,7 @@ from mcp.types import CallToolResult, TextContent  # type: ignore  # noqa: E402
 
 import arms  # noqa: E402
 import cost_model  # noqa: E402
+import delivery_cost  # noqa: E402
 import generic_result  # noqa: E402
 import link_estimator  # noqa: E402
 import size_predictor  # noqa: E402
@@ -926,6 +927,8 @@ def _compute_tabular_size_hints_from_df(
             "arrow_ipc_bytes": fitted["arrow_ipc"].bytes_at(n_rows),
             "arrow_ipc_stream_first_chunk_bytes": fitted["arrow_ipc"].bytes_at(first_chunk_rows),
             "sampled_rows": k,
+            # No arm has a body yet, so whichever is chosen still has to be encoded: the delivery cost model counts it.
+            "encode_s": {f"{arm}_blob": fit.encode_s_at(n_rows) for arm, fit in fitted.items()},
         }
         if "json_zstd" in fitted:
             sampled["json_zstd_bytes"] = fitted["json_zstd"].bytes_at(n_rows)
@@ -1433,8 +1436,11 @@ def bird_query_run_inline(
             text = arms.encode_table_text(table, "json", "zstd", 3)
             hints_for_select["json_zstd_bytes"] = len(text[0])
     mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
+    plan = _delivery_plan(sel_target, hints_for_select, hints, resolved_rows, rows_per_chunk, use_mab)
     chosen = (
-        select_format_with_mab(sel_ctx, hints_for_select, mab_state)
+        plan.arm
+        if plan is not None
+        else select_format_with_mab(sel_ctx, hints_for_select, mab_state)
         if use_mab
         else select_format_with_hints(sel_ctx, hints_for_select)
     )
@@ -1990,16 +1996,22 @@ def _inline_limit_bytes() -> int:
         return 0
 
 
-def _should_inline(encoded_bytes: int) -> bool:
-    limit = _inline_limit_bytes()
-    if limit <= 0 or encoded_bytes > limit:
-        return False
+def _rtt_ms() -> float:
+    """The round-trip time to plan with: FORMAT_LATENCY_RTT_MS, else what clients have reported, else 0 (unknown)."""
     try:
         rtt_ms = float(os.environ.get("FORMAT_LATENCY_RTT_MS", "0").strip() or 0)
     except ValueError:
         rtt_ms = 0.0
-    if rtt_ms <= 0 and link_estimator.enabled():  # no configured round-trip time: use what clients have reported
+    if rtt_ms <= 0 and link_estimator.enabled():
         rtt_ms = link_estimator.estimate_rtt_ms() or 0.0
+    return rtt_ms
+
+
+def _should_inline(encoded_bytes: int) -> bool:
+    limit = _inline_limit_bytes()
+    if limit <= 0 or encoded_bytes > limit:
+        return False
+    rtt_ms = _rtt_ms()
     mbps = _get_network_mbps()
     if rtt_ms > 0 and mbps > 0:
         # base64 adds a third; inline while that extra transfer costs less than the round trip it saves
@@ -2007,14 +2019,22 @@ def _should_inline(encoded_bytes: int) -> bool:
     return True
 
 
-def _maybe_inline(result: CallToolResult, get_data, size_hint: Optional[int], mime: str) -> CallToolResult:
-    """Return *result* with the payload bytes attached in `_meta` when the arm is small enough, else unchanged."""
-    if size_hint is not None and not _should_inline(int(size_hint)):
+def _maybe_inline(result: CallToolResult, get_data, size_hint: Optional[int], mime: str,
+                  decision: Optional[bool] = None) -> CallToolResult:
+    """Return *result* with the payload bytes attached in `_meta` when the arm is small enough, else unchanged.
+
+    *decision* is the delivery cost model's answer when it made the choice (True: attach, False: leave the link); None
+    applies the FORMAT_INLINE_MAX_BYTES rule.
+    """
+    if decision is False:
         return result
-    if size_hint is None and _inline_limit_bytes() <= 0:
-        return result
+    if decision is None:
+        if size_hint is not None and not _should_inline(int(size_hint)):
+            return result
+        if size_hint is None and _inline_limit_bytes() <= 0:
+            return result
     data = get_data()
-    if data is None or not _should_inline(len(data)):
+    if data is None or (decision is None and not _should_inline(len(data))):
         return result
     structured = dict(result.structured_content or {})
     structured["decode"] = {**structured.get("decode", {}), "transport": "inline_meta", "meta_key": INLINE_META_KEY,
@@ -2060,6 +2080,16 @@ def _cost_aware_table_arm(result_id: Optional[str], chosen: str, default_bytes: 
     container = "parquet" if chosen == "parquet_blob" else "arrow_ipc"
     best, _ = cost_model.choose_table_arm(table, table.num_rows, _table_arm_candidates(cfg, container), mbps)
     return None if best == chosen else best
+
+
+def _delivery_plan(target: OptimizationTarget, hints_for_select: Dict[str, Any], hints: Dict[str, Any], n_rows: int,
+                   rows_per_chunk: int, use_mab: bool) -> Optional["delivery_cost.Option"]:
+    """The delivery cost model's choice of arm and transport for a table, or None to keep the selector's rules
+    (FORMAT_DELIVERY_COST off, the bandit in use, or a time target with no link speed or round-trip time)."""
+    if not delivery_cost.enabled() or use_mab:
+        return None
+    priced = {**hints_for_select, "stream_chunk_rows": min(rows_per_chunk, n_rows), "encode_s": hints.get("encode_s")}
+    return delivery_cost.choose(target, priced, _get_network_mbps(), _rtt_ms() / 1000.0, n_rows)
 
 
 def _encode_chosen_blob(cfg: ResultConfig, chosen: str, comp: str, enc_strat: str, ipc_comp: str) -> None:
@@ -2339,14 +2369,19 @@ def large_result_auto(
             hints_for_select["json_zstd_bytes"] = len(src_cfg.cached_text_body[0])
 
     mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
-    chosen = select_format_with_mab(sel_ctx, hints_for_select, mab_state) if use_mab else select_format_with_hints(sel_ctx, hints_for_select)
+    plan = _delivery_plan(sel_target, hints_for_select, hints, resolved_rows, rows_per_chunk, use_mab)
+    if plan is not None:
+        chosen = plan.arm
+    else:
+        chosen = select_format_with_mab(sel_ctx, hints_for_select, mab_state) if use_mab else select_format_with_hints(sel_ctx, hints_for_select)
+    in_meta = None if plan is None else plan.transport == "inline_meta"
 
     if chosen == "json_zstd_blob" and "json_zstd_bytes" in hints_for_select:
         src_cfg = RESULT_REGISTRY[result_id]
         if src_cfg.cached_text_body is None:
             src_cfg.cached_text_body = arms.encode_table_text(_resolve_arrow_table(src_cfg), "json", "zstd", 3)
         text_body, text_raw_bytes = src_cfg.cached_text_body
-        desc =fetch_arm("json_zstd_blob", result_id).structured_content or {}
+        desc = fetch_arm("json_zstd_blob", result_id).structured_content or {}
         return _maybe_inline(CallToolResult(
             content=[TextContent(type="text", text=f"Returning compressed JSON descriptor (json_zstd_blob): {desc.get('url')}")],
             structured_content={
@@ -2357,7 +2392,7 @@ def large_result_auto(
                 "decode": {"encoding": "json_records", "transport": "http_blob", "url": desc.get("url"), "content_codec": "zstd",
                            "uncompressed_bytes": text_raw_bytes, "bytes": len(text_body)},
             },
-        ), lambda: text_body, len(text_body), "application/zstd")
+        ), lambda: text_body, len(text_body), "application/zstd", in_meta)
 
     if chosen == "json":
         try:
@@ -2470,7 +2505,7 @@ def large_result_auto(
                 structured_content=structured,
             ),
             lambda: _ipc_blob_data(RESULT_REGISTRY[desc["id"]], desc["id"]),
-            hints_for_select["arrow_ipc_bytes"], "application/vnd.apache.arrow.file",
+            hints_for_select["arrow_ipc_bytes"], "application/vnd.apache.arrow.file", in_meta,
         )
 
     # parquet_blob default
@@ -2494,7 +2529,7 @@ def large_result_auto(
             structured_content=structured,
         ),
         lambda: _parquet_blob_data(RESULT_REGISTRY[desc["id"]], desc["id"]),
-        hints_for_select["parquet_bytes"], "application/octet-stream",
+        hints_for_select["parquet_bytes"], "application/octet-stream", in_meta,
     )
 
 
