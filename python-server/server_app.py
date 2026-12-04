@@ -75,6 +75,7 @@ from mcp.types import CallToolResult, TextContent  # type: ignore  # noqa: E402
 import arms  # noqa: E402
 import cost_model  # noqa: E402
 import link_estimator  # noqa: E402
+import size_predictor  # noqa: E402
 import security  # noqa: E402
 from arms import REGISTRY  # noqa: E402
 from format_selector import (  # noqa: E402
@@ -275,6 +276,7 @@ def _populate_materialized_caches(
     table: Optional[pa.Table] = None,
     parquet_bytes: Optional[bytes] = None,
     rows_per_chunk: int = 8192,
+    hints: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     F2 + F7 + F10: at registration time, populate `cached_hints` and the
@@ -302,14 +304,15 @@ def _populate_materialized_caches(
 
     # F2: hints (re-uses table when present so we don't re-encode).
     try:
-        hints = _compute_tabular_size_hints_from_df(
-            df,
-            rows_per_chunk=rows_per_chunk,
-            comp=default_comp,
-            enc_strat=default_enc_strat,
-            ipc_comp=default_ipc_comp,
-            table=table,
-        )
+        if hints is None:
+            hints = _compute_tabular_size_hints_from_df(
+                df,
+                rows_per_chunk=rows_per_chunk,
+                comp=default_comp,
+                enc_strat=default_enc_strat,
+                ipc_comp=default_ipc_comp,
+                table=table,
+            )
         cfg.cached_hints = {
             "rows_per_chunk": int(rows_per_chunk),
             "parquet_compression": default_comp,
@@ -319,6 +322,8 @@ def _populate_materialized_caches(
         }
     except Exception:
         cfg.cached_hints = None
+    # Sized from a sample: leave the blobs to be encoded when one of them is fetched.
+    eager = not (hints or {}).get("sampled_rows")
 
     # F7: cache JSON records when the payload is small enough that storing
     # them is cheap (this is the BIRD common case: <= SMALL_PAYLOAD_CELLS).
@@ -343,7 +348,7 @@ def _populate_materialized_caches(
         if parquet_bytes is not None:
             cfg.cached_parquet_blob_bytes = parquet_bytes
             cfg.cached_parquet_codec = (default_comp, default_enc_strat)
-        elif table is not None:
+        elif table is not None and eager:
             enc = _encode_parquet(table, default_comp, default_enc_strat)
             cfg.cached_parquet_blob_bytes = enc
             cfg.cached_parquet_codec = (default_comp, default_enc_strat)
@@ -353,7 +358,7 @@ def _populate_materialized_caches(
 
     # F7: cache encoded Arrow IPC bytes for the default codec.
     try:
-        if table is not None:
+        if table is not None and eager:
             cfg.cached_arrow_ipc_blob_bytes = _encode_arrow_ipc_file(
                 table, default_ipc_comp,
             )
@@ -903,9 +908,29 @@ def _compute_tabular_size_hints_from_df(
 
     if table is None:
         table = pa.Table.from_pandas(df, preserve_index=False)
+    first_chunk_rows = min(rows_per_chunk, n_rows)
+    k = size_predictor.sample_rows()
+    if 0 < k < n_rows:
+        # Size every arm from a row sample; only the arm that is sent gets encoded in full.
+        encoders = {"parquet": lambda t: _encode_parquet(t, comp, enc_strat), "arrow_ipc": lambda t: _encode_arrow_ipc_file(t, ipc_comp)}
+        if _text_arms_enabled() and _json_obvious_winner_bytes() < json_bytes <= _text_arms_max_json_bytes():
+            encoders["json_zstd"] = lambda t: arms.encode_table_text(t, "json", "zstd", 3)[0]
+        fitted = size_predictor.fit(table, encoders, k)
+        sampled = {
+            "resolved_n_rows": n_rows,
+            "resolved_n_cols": n_cols,
+            "json_bytes": int(json_bytes),
+            "parquet_bytes": fitted["parquet"].bytes_at(n_rows),
+            "parquet_stream_first_chunk_bytes": fitted["parquet"].bytes_at(first_chunk_rows),
+            "arrow_ipc_bytes": fitted["arrow_ipc"].bytes_at(n_rows),
+            "arrow_ipc_stream_first_chunk_bytes": fitted["arrow_ipc"].bytes_at(first_chunk_rows),
+            "sampled_rows": k,
+        }
+        if "json_zstd" in fitted:
+            sampled["json_zstd_bytes"] = fitted["json_zstd"].bytes_at(n_rows)
+        return sampled
     parquet_bytes = len(_encode_parquet(table, comp, enc_strat))
     arrow_ipc_bytes = len(_encode_arrow_ipc_file(table, ipc_comp))
-    first_chunk_rows = min(rows_per_chunk, n_rows)
     if first_chunk_rows > 0:
         chunk_table = table.slice(0, first_chunk_rows)
         parquet_stream_first_chunk_bytes = len(
@@ -1401,8 +1426,11 @@ def bird_query_run_inline(
     }
     text = None
     if _text_arm_applies(hints_for_select["json_bytes"], sel_target):
-        text = arms.encode_table_text(table, "json", "zstd", 3)
-        hints_for_select["json_zstd_bytes"] = len(text[0])
+        if "json_zstd_bytes" in hints:  # sized from a sample; encoded only if chosen
+            hints_for_select["json_zstd_bytes"] = int(hints["json_zstd_bytes"])
+        else:
+            text = arms.encode_table_text(table, "json", "zstd", 3)
+            hints_for_select["json_zstd_bytes"] = len(text[0])
     mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
     chosen = (
         select_format_with_mab(sel_ctx, hints_for_select, mab_state)
@@ -1459,6 +1487,7 @@ def bird_query_run_inline(
             df=df,
             table=table,
             parquet_bytes=pq_bytes,
+            hints=hints,
         )
     except Exception:
         cfg.cached_hints = None
@@ -2027,10 +2056,19 @@ def _cost_aware_table_arm(result_id: Optional[str], chosen: str, default_bytes: 
     if default_bytes * 8.0 / (mbps * 1e6) <= cost_model.TABLE_SKIP_TRANSFER_S:
         return None
     table = _resolve_arrow_table(cfg)
-    sample = table.slice(0, cost_model.TABLE_SAMPLE_ROWS)
     container = "parquet" if chosen == "parquet_blob" else "arrow_ipc"
-    best, _ = cost_model.choose_table_arm(sample, table.num_rows, _table_arm_candidates(cfg, container), mbps)
+    best, _ = cost_model.choose_table_arm(table, table.num_rows, _table_arm_candidates(cfg, container), mbps)
     return None if best == chosen else best
+
+
+def _encode_chosen_blob(cfg: ResultConfig, chosen: str, comp: str, enc_strat: str, ipc_comp: str) -> None:
+    """Sizes came from a sample, so no body exists yet: encode the chosen blob arm once and keep it for the data plane."""
+    if chosen == "parquet_blob" and cfg.cached_parquet_codec != (comp, enc_strat):
+        cfg.cached_parquet_blob_bytes = _encode_parquet(_resolve_arrow_table(cfg), comp, enc_strat)
+        cfg.cached_parquet_codec = (comp, enc_strat)
+    elif chosen == "arrow_ipc_blob" and cfg.cached_arrow_ipc_codec != ipc_comp:
+        cfg.cached_arrow_ipc_blob_bytes = _encode_arrow_ipc_file(_resolve_arrow_table(cfg), ipc_comp)
+        cfg.cached_arrow_ipc_codec = ipc_comp
 
 
 def _text_arms_enabled() -> bool:
@@ -2290,19 +2328,24 @@ def large_result_auto(
     }
 
     # Compressed JSON competes in the selector like any other blob arm: its size goes in as a hint.
-    text_body = None
     if result_id is not None and _text_arm_applies(hints_for_select["json_bytes"], sel_target):
         src_cfg = RESULT_REGISTRY[result_id]
-        if src_cfg.cached_text_body is None:  # kept so the data plane serves these bytes instead of encoding them again
-            src_cfg.cached_text_body = arms.encode_table_text(_resolve_arrow_table(src_cfg), "json", "zstd", 3)
-        text_body, text_raw_bytes = src_cfg.cached_text_body
-        hints_for_select["json_zstd_bytes"] = len(text_body)
+        if src_cfg.cached_text_body is None and "json_zstd_bytes" in hints:  # sized from a sample; encoded only if chosen
+            hints_for_select["json_zstd_bytes"] = int(hints["json_zstd_bytes"])
+        else:
+            if src_cfg.cached_text_body is None:  # kept so the data plane serves these bytes instead of encoding them again
+                src_cfg.cached_text_body = arms.encode_table_text(_resolve_arrow_table(src_cfg), "json", "zstd", 3)
+            hints_for_select["json_zstd_bytes"] = len(src_cfg.cached_text_body[0])
 
     mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
     chosen = select_format_with_mab(sel_ctx, hints_for_select, mab_state) if use_mab else select_format_with_hints(sel_ctx, hints_for_select)
 
-    if chosen == "json_zstd_blob" and text_body is not None:
-        desc = fetch_arm("json_zstd_blob", result_id).structured_content or {}
+    if chosen == "json_zstd_blob" and "json_zstd_bytes" in hints_for_select:
+        src_cfg = RESULT_REGISTRY[result_id]
+        if src_cfg.cached_text_body is None:
+            src_cfg.cached_text_body = arms.encode_table_text(_resolve_arrow_table(src_cfg), "json", "zstd", 3)
+        text_body, text_raw_bytes = src_cfg.cached_text_body
+        desc =fetch_arm("json_zstd_blob", result_id).structured_content or {}
         return _maybe_inline(CallToolResult(
             content=[TextContent(type="text", text=f"Returning compressed JSON descriptor (json_zstd_blob): {desc.get('url')}")],
             structured_content={
@@ -2402,6 +2445,9 @@ def large_result_auto(
             content=[TextContent(type="text", text=f"Returning {alt_arm} descriptor (cost-aware codec choice for {chosen}): {desc.get('url')}")],
             structured_content=structured,
         )
+
+    if hints.get("sampled_rows") and result_id is not None:
+        _encode_chosen_blob(RESULT_REGISTRY[result_id], chosen, comp, enc_strat, ipc_comp)
 
     if chosen == "arrow_ipc_blob":
         desc = large_arrow_ipc_blob(

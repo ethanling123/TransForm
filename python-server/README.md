@@ -40,6 +40,7 @@ MCP endpoint: `http://localhost:8000/mcp/mcp`. The client and sweep scripts are 
 | `TRANSFORM_URL_SECRET`, `TRANSFORM_SIGNING_KEY` | random per process | HMAC secret for links and base64 Ed25519 private key for grants; set both for multi-worker or two-machine runs |
 | `FORMAT_LATENCY_RTT_MS` | `0` | with a link speed set, inline only while the extra base64 transfer time is less than this round trip |
 | `FORMAT_TEXT_ARMS` | on | zstd-compressed JSON (`json_zstd_blob`) is a selector candidate for tables in `large_result_auto` and `bird_query_run_inline`, scored with Parquet and Arrow for `min_bytes` and `min_latency`; `0` removes it. Clients decode it with `decode.content_codec` and `decode.uncompressed_bytes` |
+| `FORMAT_HINTS_SAMPLE_ROWS` | `0` (off) | a table with more rows than this is sized for the selector from a sample of this many rows (`size_predictor.py`) instead of encoding every arm in full; only the arm that is fetched is then encoded. `2000` is the measured setting |
 | `FORMAT_TEXT_ARMS_MAX_JSON_BYTES` | `1000000` | tables whose JSON is larger than this (or at most `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES`, which go inline) are not encoded as compressed JSON |
 | `FORMAT_SELECT_TARGET` | `min_latency` | `min_bytes`, `min_latency` or `min_time_to_first_rows` |
 | `FORMAT_LATENCY_NETWORK_MBPS` | `0` | link rate the latency target assumes; at 0 it falls back to bytes |

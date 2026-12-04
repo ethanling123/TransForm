@@ -16,6 +16,7 @@ services:
       FORMAT_COST_AWARE: ${FORMAT_COST_AWARE:-}
       FORMAT_INLINE_MAX_BYTES: ${FORMAT_INLINE_MAX_BYTES:-}
       FORMAT_TEXT_ARMS: ${FORMAT_TEXT_ARMS:-0}
+      FORMAT_HINTS_SAMPLE_ROWS: ${FORMAT_HINTS_SAMPLE_ROWS:-0}
       PARQUET_ENCODING_STRATEGY: data_driven
     working_dir: /scratch
     tmpfs: [/scratch]

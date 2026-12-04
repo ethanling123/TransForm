@@ -131,7 +131,8 @@ async def main():
     parser.add_argument("--conditional", action="store_true", help="synthetic: fetch a result, then fetch it again with If-None-Match")
     parser.add_argument("--large", action="store_true", help="with --breakdown: results of 10K to 80K rows (up to about 2 MB)")
     parser.add_argument("--tables", action="store_true", help="only time the selector on three larger uploaded tables")
-    parser.add_argument("--text-arm", action="store_true", help="mid-sized tables: every arm including compressed JSON, then the selector")
+    parser.add_argument("--sizing", action="store_true", help="fresh uploads of larger tables: registration, then selector call and fetch")
+    parser.add_argument("--text-arm",action="store_true", help="mid-sized tables: every arm including compressed JSON, then the selector")
     args = parser.parse_args()
     profile = os.environ.get("PROFILE", "unshaped")
     rows = []
@@ -173,6 +174,9 @@ async def main():
             return _write(args.out, rows)
         if args.tables:
             await larger_tables(session, client, record, args.reps)
+            return _write(args.out, rows)
+        if args.sizing:
+            await sizing_experiment(session, client, record, args.reps)
             return _write(args.out, rows)
         if args.text_arm:
             await text_arm_experiment(session, client, record, args.reps)
@@ -303,6 +307,29 @@ async def _larger_tables(session, client, record, reps):
         await timed(fn, up["n_rows"])
         runs = [await timed(fn, up["n_rows"]) for _ in range(reps)]
         record(f"tables {label}", "selector min_latency", runs[-1][2], runs[0][0], statistics.median(r[1] for r in runs))
+
+
+async def sizing_experiment(session, client, record, reps):
+    """A fresh upload each repetition, so the server sizes the arms every time: the upload and registration, then the
+    selector call and the fetch. Run with FORMAT_HINTS_SAMPLE_ROWS unset and at 2000 on the server."""
+    rng = np.random.default_rng(3)
+    shapes = {
+        "mixed 20000x6": uploaded_table(20_000),
+        "mixed 200000x6": uploaded_table(200_000),
+        "numeric 50000x20 random": pa.table({f"c{i}": (rng.random(50_000) if i % 2 else rng.integers(0, 10**9, 50_000)) for i in range(20)}),
+        "categorical 200000x8": pa.table({f"k{i}": np.array([f"value-{j}" for j in range(30)])[rng.integers(0, 30, 200_000)] for i in range(8)}),
+    }
+    for label, table in shapes.items():
+        body = _parquet(table)
+        registers, selects = [], []
+        for _ in range(1 + reps):
+            t = time.perf_counter()
+            up = await register_materialized(client, body)
+            registers.append(time.perf_counter() - t)
+            fn = (await table_formats(session, client, up["result_id"], up["n_rows"], up["n_cols"]))[-1][1]
+            selects.append(await timed(fn, up["n_rows"]))
+        record(f"sizing {label}", "upload and register", "", len(body), statistics.median(registers[1:]))
+        record(f"sizing {label}", "selector call + fetch", selects[-1][2], selects[-1][0], statistics.median(r[1] for r in selects[1:]))
 
 
 async def text_arm_experiment(session, client, record, reps):

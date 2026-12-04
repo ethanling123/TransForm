@@ -26,6 +26,8 @@ from typing import Callable, Dict, Tuple
 
 import pyarrow as pa
 
+import size_predictor
+
 SAMPLE_BYTES = 256 * 1024
 CALIBRATION_BYTES = 1024 * 1024
 
@@ -120,24 +122,21 @@ TABLE_SKIP_TRANSFER_S = 0.02  # a default that crosses the link in under this ca
 TABLE_MIN_GAIN = 0.05  # switch away from the default only for at least this fraction of its estimated cost
 
 
-def choose_table_arm(sample, total_rows: int, candidates, mbps: float):
-    """Pick the cheapest (encode + transfer + decode) table arm from a row sample.
+def choose_table_arm(table, total_rows: int, candidates, mbps: float):
+    """Pick the cheapest (encode + transfer + decode) table arm from a row sample of *table*.
 
     `candidates` is a list of (arm, encode(table) -> bytes, decode(bytes) -> object, already_encoded); the first is the
-    server's default. Sizes and times from the sample are scaled linearly to `total_rows`. An arm whose bytes are already
-    cached pays no encode time. Decode time on the server stands in for the client's.
+    server's default. The sample, the sizes and the times come from size_predictor.fit (at most TABLE_SAMPLE_ROWS rows
+    spread over the table), scaled to `total_rows`. An arm whose bytes are already cached pays no encode time. Decode time
+    on the server stands in for the client's.
     Returns (arm, report) where report maps arm -> dict(cost_s, bytes, encode_s, decode_s).
     """
-    scale = total_rows / max(1, sample.num_rows)
+    fits = size_predictor.fit(table, {arm: encode for arm, encode, _, _ in candidates}, TABLE_SAMPLE_ROWS,
+                              {arm: decode for arm, _, decode, _ in candidates})
     report: Dict[str, Dict[str, float]] = {}
-    for arm, encode, decode, cached in candidates:
-        t = time.perf_counter()
-        data = encode(sample)
-        encode_s = (time.perf_counter() - t) * scale
-        t = time.perf_counter()
-        decode(data)
-        decode_s = (time.perf_counter() - t) * scale
-        size = len(data) * scale
+    for arm, _, _, cached in candidates:
+        f = fits[arm]
+        size, encode_s, decode_s = f.bytes_at(total_rows), f.encode_s_at(total_rows), f.decode_s_at(total_rows)
         cost = (0.0 if cached else encode_s) + size * 8.0 / (mbps * 1e6) + decode_s
         report[arm] = {"cost_s": cost, "bytes": size, "encode_s": encode_s, "decode_s": decode_s}
     default = candidates[0][0]
