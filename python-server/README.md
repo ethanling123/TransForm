@@ -42,7 +42,7 @@ MCP endpoint: `http://localhost:8000/mcp/mcp`. The client and sweep scripts are 
 | `FORMAT_TEXT_ARMS` | on | zstd-compressed JSON (`json_zstd_blob`) is a selector candidate for tables in `large_result_auto` and `bird_query_run_inline`, scored with Parquet and Arrow for `min_bytes` and `min_latency`; `0` removes it. Clients decode it with `decode.content_codec` and `decode.uncompressed_bytes` |
 | `FORMAT_HINTS_SAMPLE_ROWS` | `0` (off) | a table with more rows than this is sized for the selector from a sample of this many rows (`size_predictor.py`) instead of encoding every arm in full; only the arm that is fetched is then encoded. `2000` is the measured setting |
 | `FORMAT_TEXT_ARMS_MAX_JSON_BYTES` | `1000000` | tables whose JSON is larger than this (or at most `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES`, which go inline) are not encoded as compressed JSON |
-| `FORMAT_DELIVERY_COST` | off | `1`: one cost model (`delivery_cost.py`) picks the arm and how it is delivered for a table: JSON inline, a blob in `_meta`, a blob behind a link, or a stream, each priced in round trips, transfer, encode and decode. It replaces the inline cutoff above 4,096 bytes and the `FORMAT_INLINE_MAX_BYTES` rule. The time targets need a link speed and a round-trip time (configured, or learned with `FORMAT_LEARN_LINK=1`); without them the old rules apply. Not used with `use_mab` |
+| `FORMAT_DELIVERY_COST` | off | `1`: one cost model (`delivery_cost.py`) picks the arm and how it is delivered for a table: JSON inline, a blob in `_meta`, a blob behind a link, or a stream, each priced in round trips, transfer, encode and decode. It replaces the inline cutoff above 4,096 bytes and the `FORMAT_INLINE_MAX_BYTES` rule. Text and other bytes are priced the same way: the text itself in the tool result, or the payload raw, gzip, zstd or brotli in `_meta` or behind a link; with `FORMAT_COST_AWARE=1` the codec sizes come from a sample and compression time is counted. The time targets need a link speed and a round-trip time (configured, or learned with `FORMAT_LEARN_LINK=1`); without them the old rules apply. Not used with `use_mab` |
 | `FORMAT_DELIVERY_INLINE_MAX_BYTES` | `1000000` | with `FORMAT_DELIVERY_COST=1`: nothing larger than this is put in a tool result |
 | `FORMAT_GENERIC_EXTRACT` | off | for text and JSON results sent with `deliver_result` / `generic_result_auto`: `smaller` sends an embedded array of flat records through the table arms only when that is fewer bytes than the whole result compressed, `always` whenever the split is exact (see "Generic results") |
 | `FORMAT_SELECT_TARGET` | `min_latency` | `min_bytes`, `min_latency` or `min_time_to_first_rows` |
@@ -99,6 +99,39 @@ replaced by `[]`), `rows` and `text_style` (the `json.dumps` arguments that rebu
 Measured on recorded tool results (`benchmarks/analysis/generic_arm.py`), the split almost never beats compressing the
 whole result, because the tables are small and their smallest arm is compressed JSON; sending text and JSON over the
 cutoff through the codec arms is where the bytes are saved. Python server only.
+
+## Gateway (other MCP servers behind the selector)
+
+[gateway.py](gateway.py) puts the selector in front of MCP servers that were not written for it. It connects to the
+servers named in a config file (the `mcpServers` form MCP clients use: `command`, `args`, `env` for a stdio server, `url`
+for a streamable HTTP one), offers their tools under their own names at `/gateway/`, and serves the data plane on the
+same origin:
+
+```bash
+TRANSFORM_GATEWAY_CONFIG=servers.json .venv/bin/python -m uvicorn gateway:app --port 8000
+```
+
+A tool call is forwarded to the server that owns the tool. What comes back:
+
+- A result whose text and structured content together are at most the inline cutoff, and any error: as the upstream
+  sent it.
+- Larger: each text block over the cutoff, and the structured content if it is over the cutoff, goes through
+  `deliver_result`. A text block over 512 bytes that is the structured content serialised (servers often send both) is
+  not sent; the client writes it again from the structured content. A result of many small blocks goes out as one JSON
+  value. Images and other blocks pass through. If no part would change, the result is forwarded unchanged.
+
+The reply lists the parts under `gateway` in its structured content, and `client.mcp_client.open_gateway_result` (or
+`call_gateway_tool`) fetches, decodes and returns the result the upstream server gave. Two servers offering the same
+tool name are refused at start.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `TRANSFORM_GATEWAY_CONFIG` | unset | path of the config file; without it the gateway has no tools |
+| `TRANSFORM_GATEWAY_PASSTHROUGH` | off | `1`: every result is forwarded unchanged (the baseline in measurements) |
+| `TRANSFORM_GATEWAY_RECORD` | unset | path of a file that gets one JSON line per call: server, tool, arguments, the upstream's result and its time |
+
+Recorded runs of MCPMark, MCP-Atlas and DynamicMCPBench are replayed through it by `benchmarks/gateway/` (REPORT.md,
+section 21). Python server only.
 
 ## Arm registry
 

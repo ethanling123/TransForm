@@ -2092,6 +2092,17 @@ def _delivery_plan(target: OptimizationTarget, hints_for_select: Dict[str, Any],
     return delivery_cost.choose(target, priced, _get_network_mbps(), _rtt_ms() / 1000.0, n_rows)
 
 
+def _text_delivery_plan(target: OptimizationTarget, hints: Dict[str, Any], cfg: ResultConfig, use_mab: bool) -> Optional["delivery_cost.Option"]:
+    """The delivery cost model's choice for text or other bytes, or None to keep the selector's rules (as `_delivery_plan`).
+    Only UTF-8 text and JSON can be returned as inline text; other payloads keep their blob options."""
+    if not delivery_cost.enabled() or use_mab:
+        return None
+    mime = (cfg.raw_mime_type or "").lower()
+    is_text = (mime.startswith("text/") or mime == "application/json") and (cfg.raw_charset or "utf-8").lower().replace("-", "") == "utf8"
+    priced = hints if is_text else {**hints, "text_inline_bytes": None}
+    return delivery_cost.choose(target, priced, _get_network_mbps(), _rtt_ms() / 1000.0)
+
+
 def _encode_chosen_blob(cfg: ResultConfig, chosen: str, comp: str, enc_strat: str, ipc_comp: str) -> None:
     """Sizes came from a sample, so no body exists yet: encode the chosen blob arm once and keep it for the data plane."""
     if chosen == "parquet_blob" and cfg.cached_parquet_codec != (comp, enc_strat):
@@ -2178,6 +2189,10 @@ def large_result_auto(
             hints: Dict[str, Any] = unstructured
             mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
             chosen = select_format_with_mab(sel_ctx, hints, mab_state) if use_mab else select_format_with_hints(sel_ctx, hints)
+            plan = _text_delivery_plan(sel_target, unstructured, cfg, use_mab)
+            if plan is not None:
+                chosen = plan.arm
+            in_meta = None if plan is None else plan.transport == "inline_meta"
 
             if chosen == "text_inline":
                 data = cfg.raw_path.read_bytes()
@@ -2239,7 +2254,7 @@ def large_result_auto(
                         content=[TextContent(type="text", text=f"Returning {codec} blob descriptor ({chosen}): {url}")],
                         structured_content=structured,
                     ),
-                    lambda: _raw_codec_blob(cfg, result_id, chosen), None, mime,
+                    lambda: _raw_codec_blob(cfg, result_id, chosen), None, mime, in_meta,
                 )
 
             if chosen == "gzip_blob":
@@ -2278,7 +2293,7 @@ def large_result_auto(
                         content=[TextContent(type="text", text=f"Returning gzip blob descriptor (gzip_blob): {descriptor['url']}")],
                         structured_content=structured,
                     ),
-                    lambda: _raw_gzip_blob(cfg, result_id), None, descriptor["mime_type"],
+                    lambda: _raw_gzip_blob(cfg, result_id), None, descriptor["mime_type"], in_meta,
                 )
 
             # raw_blob default
@@ -2316,7 +2331,7 @@ def large_result_auto(
                     content=[TextContent(type="text", text=f"Returning raw blob descriptor (raw_blob): {descriptor['url']}")],
                     structured_content=structured,
                 ),
-                lambda: cfg.raw_path.read_bytes(), int(unstructured["raw_bytes"]), descriptor["mime_type"],
+                lambda: cfg.raw_path.read_bytes(), int(unstructured["raw_bytes"]), descriptor["mime_type"], in_meta,
             )
 
     # Tabular branch.

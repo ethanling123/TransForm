@@ -1,4 +1,4 @@
-"""One cost model for how a table reaches the client (experimental, off unless FORMAT_DELIVERY_COST=1).
+"""One cost model for how a result reaches the client (experimental, off unless FORMAT_DELIVERY_COST=1).
 
 The selector used to decide in three places: a fixed byte cutoff below which a table goes inline as JSON, a comparison of
 blob sizes (or transfer plus decode times) above it, and a separate rule for putting a chosen blob in the tool result's
@@ -15,6 +15,9 @@ min_bytes the fewest bytes on the wire, where a link pays for its descriptor and
 come from the configuration or from what clients reported (link_estimator); without both, the time targets fall back to the
 old rules.
 
+Text and other bytes (`text_options`) are priced the same way: the text itself in the tool result, or the payload raw,
+gzip, zstd or brotli in `_meta` or behind a link.
+
 This module does not import ``server_app``; the server calls into it.
 """
 
@@ -24,6 +27,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import cost_model
 from format_selector import OptimizationTarget, _decode_ns_per_byte
 
 BASE64 = 4.0 / 3.0
@@ -37,7 +41,12 @@ META_OVERHEAD_BYTES = DESCRIPTOR_BYTES + 150
 # link near 500 KB there. JSON records cost far more per byte than a base64 string.
 INLINE_JSON_NS_PER_BYTE = 150.0
 INLINE_META_NS_PER_BYTE = 1.0
-BLOBS = (("json_zstd_blob", "json_zstd_bytes"), ("parquet_blob", "parquet_bytes"), ("arrow_ipc_blob", "arrow_ipc_bytes"))
+# Text in the tool result is a JSON string with escapes: writing and parsing it took about a fifth longer per byte than a
+# base64 string (3.1 against 2.5 ns per byte in Python's json), so it is priced a fifth above INLINE_META_NS_PER_BYTE.
+INLINE_TEXT_NS_PER_BYTE = 1.2
+TEXT_INLINE_OVERHEAD_BYTES = 250  # the structured content around an inline text
+TEXT_ARMS = (("raw_blob", "raw_bytes"), ("zstd_blob", "zstd_bytes"), ("gzip_blob", "gzip_bytes"), ("brotli_blob", "brotli_bytes"))
+BLOBS =(("json_zstd_blob", "json_zstd_bytes"), ("parquet_blob", "parquet_bytes"), ("arrow_ipc_blob", "arrow_ipc_bytes"))
 STREAMS = (("parquet_stream", "parquet_stream_first_chunk_bytes", "parquet_bytes", "parquet_blob"),
            ("arrow_ipc_stream", "arrow_ipc_stream_first_chunk_bytes", "arrow_ipc_bytes", "arrow_ipc_blob"))
 RANK = {"inline": 0, "inline_meta": 1, "link": 2, "stream": 3}
@@ -113,11 +122,50 @@ def options(hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -
     return out
 
 
+def text_options(hints: Dict[str, Any], mbps: float, rtt_s: float) -> List[Option]:
+    """Every way to deliver the text or bytes the unstructured hints describe: the text itself in the tool result, and
+    the payload raw or under each codec whose size is known, in `_meta` or behind a link.
+
+    With sizes estimated from a sample (FORMAT_COST_AWARE) the hints carry `compute_s`, compression plus decompression per
+    arm, and nothing is compressed until an arm is chosen. With exact sizes every codec has already run, so only the
+    decompression is left to pay."""
+    timed = mbps > 0 and rtt_s > 0
+    tx = (lambda b: b * 8.0 / (mbps * 1e6)) if timed else (lambda b: 0.0)
+    rtt = rtt_s if timed else 0.0
+    cap = inline_max_bytes()
+    raw_bytes = int(hints["raw_bytes"])
+    compute = hints.get("compute_s")
+    text_ns = _env_float("FORMAT_DELIVERY_INLINE_TEXT_NS_PER_BYTE", INLINE_TEXT_NS_PER_BYTE)
+    meta_ns = _env_float("FORMAT_DELIVERY_INLINE_META_NS_PER_BYTE", INLINE_META_NS_PER_BYTE)
+
+    def work(arm: str) -> float:
+        if compute is not None:
+            return float(compute.get(arm, 0.0))
+        return raw_bytes * cost_model.calibrate()[arm][1] if arm in cost_model.CODECS else 0.0
+
+    out: List[Option] = []
+    if hints.get("text_inline_bytes") is not None and raw_bytes <= cap:
+        seconds = tx(raw_bytes + TEXT_INLINE_OVERHEAD_BYTES) + raw_bytes * text_ns / 1e9
+        out.append(Option("text_inline", "inline", raw_bytes + TEXT_INLINE_OVERHEAD_BYTES, seconds, seconds))
+    for arm, key in TEXT_ARMS:
+        if hints.get(key) is None:
+            continue
+        size = int(hints[key])
+        seconds = rtt + tx(size + LINK_OVERHEAD_BYTES) + work(arm)
+        out.append(Option(arm, "link", size + LINK_OVERHEAD_BYTES, seconds, seconds))
+        inline_size = int(size * BASE64) + META_OVERHEAD_BYTES
+        if inline_size <= cap:
+            seconds = tx(inline_size) + inline_size * meta_ns / 1e9 + work(arm)
+            out.append(Option(arm, "inline_meta", inline_size, seconds, seconds))
+    return out
+
+
 def choose(target: OptimizationTarget, hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -> Optional[Option]:
-    """The cheapest option for the target, or None when a time target has no link to price (the caller keeps the old rules)."""
+    """The cheapest option for the target, or None when a time target has no link to price (the caller keeps the old rules).
+    Hints with `raw_bytes` describe text or bytes (`text_options`); any others describe a table (`options`)."""
     if target != OptimizationTarget.MIN_BYTES and not (mbps > 0 and rtt_s > 0):
         return None
-    candidates = options(hints, mbps, rtt_s, n_rows)
+    candidates = text_options(hints, mbps, rtt_s) if "raw_bytes" in hints else options(hints, mbps, rtt_s, n_rows)
     if target == OptimizationTarget.MIN_BYTES:
         key = lambda o: (o.wire_bytes, RANK[o.transport])
     elif target == OptimizationTarget.MIN_TIME_TO_FIRST_ROWS:

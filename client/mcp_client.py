@@ -702,6 +702,49 @@ async def fetch_generic_result(client: httpx.AsyncClient, data: Dict[str, Any]) 
     return text if generic["kind"] == "text" else json.loads(text)
 
 
+async def open_gateway_result(client: httpx.AsyncClient, result: Any) -> Any:
+    """The upstream tool result behind a reply of the gateway (python-server/gateway.py), fetching what is not inline.
+    A reply the gateway forwarded unchanged comes back as it is."""
+    from mcp import types
+
+    # the field is structuredContent in version 1 of the MCP library and structured_content in version 2
+    reply = getattr(result, "structuredContent", None) or getattr(result, "structured_content", None)
+    gateway = reply.get("gateway") if isinstance(reply, dict) else None
+    if not isinstance(gateway, dict) or not ("parts" in gateway or "content" in gateway):
+        return result
+
+    async def opened(part: Dict[str, Any]) -> Any:
+        data = part["delivered"]
+        inline = part.get("inline")
+        if inline:
+            payload = base64.b64decode(inline["data"])
+            if hashlib.sha256(payload).hexdigest() != inline["sha256"]:
+                raise RuntimeError("inline payload failed its sha256 check")
+            data = {**data, "inline_bytes": payload}
+        return await fetch_generic_result(client, data)
+
+    import json
+
+    structured = gateway.get("structured")
+    if structured is not None:
+        structured = await opened(structured) if "delivered" in structured else structured["value"]
+    content = await opened(gateway["content"]) if "content" in gateway else []
+    for part in gateway.get("parts", ()):
+        block = dict(part["block"])
+        if "delivered" in part:
+            block["text"] = await opened(part)
+        elif "structured_as_text" in part:
+            block["text"] = json.dumps(structured, **part["structured_as_text"])
+        content.append(block)
+    return types.CallToolResult.model_validate({"content": content, "structuredContent": structured, "_meta": gateway.get("meta")})
+
+
+async def call_gateway_tool(session: ClientSession, client: httpx.AsyncClient, name: str,
+                            arguments: Optional[Dict[str, Any]] = None) -> Any:
+    """Call an upstream tool through the gateway and return the result the upstream server gave."""
+    return await open_gateway_result(client, await session.call_tool(name, arguments=arguments))
+
+
 async def fetch_stream_chunks(
     client: httpx.AsyncClient,
     url: str,
