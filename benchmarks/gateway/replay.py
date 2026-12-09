@@ -6,6 +6,8 @@ client got back the result that was recorded.
 The gateway must be running in front of benchmarks/gateway/replay_upstream.py with the same recording. One row per call:
 `result_bytes` is the recorded result as JSON, `reply_bytes` the tool reply the gateway sent, `fetched_bytes` what the
 client then downloaded from the data plane, `seconds` the median over the repetitions of call plus fetch plus decode.
+With --http-encoding (benchmarks/gateway/http_compression.py) `reply_bytes` is the HTTP response body of the call as it
+crossed the wire, compressed.
 """
 
 from __future__ import annotations
@@ -16,8 +18,14 @@ import csv
 import json
 import statistics
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from benchmarks.gateway import http_compression, learn_link
 from client import mcp_client
 
 FIELDS = ("label", "index", "server", "tool", "result_bytes", "reply_bytes", "fetched_bytes", "fetches", "seconds", "same", "arms")
@@ -50,9 +58,26 @@ def _arms(reply) -> str:
     return " ".join(sent)
 
 
-async def replay(calls: list, url: str, label: str, reps: int) -> list:
+@asynccontextmanager
+async def _connect(url: str, encoding: str):
+    """(session, client for the data plane, the transport that counts MCP response bodies when an encoding is asked for)."""
+    if not encoding:
+        async with mcp_client.connect(url) as (session, http):
+            yield session, http, None
+        return
+    transport = http_compression.Transport(encoding)
+    async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(30.0, read=300.0)) as mcp_http, \
+            streamable_http_client(url, http_client=mcp_http) as (read, write, *_), ClientSession(read, write) as session:
+        await session.initialize()
+        async with httpx.AsyncClient() as http:
+            yield session, http, transport
+
+
+async def replay(calls: list, url: str, label: str, reps: int, encoding: str = "", learn: bool = False) -> list:
     rows = []
-    async with mcp_client.connect(url) as (session, http):
+    async with _connect(url, encoding) as (session, http, transport):
+        if learn:
+            print(f"{label}: link as the server learned it: {await learn_link.teach(url, http)}")
         fetched = []
 
         async def count(response):
@@ -63,6 +88,8 @@ async def replay(calls: list, url: str, label: str, reps: int) -> list:
             times = []
             for rep in range(reps + 1):  # the first one warms the connection and is not timed
                 fetched.clear()
+                if transport:
+                    transport.sizes.clear()
                 started = time.perf_counter()
                 reply = await session.call_tool(call["tool"], arguments={**(call["arguments"] or {}), "_replay_line": index})
                 result = await mcp_client.open_gateway_result(http, reply)
@@ -70,7 +97,8 @@ async def replay(calls: list, url: str, label: str, reps: int) -> list:
                     times.append(time.perf_counter() - started)
             rows.append({"label": label, "index": index, "server": call.get("server", ""), "tool": call["tool"],
                          "result_bytes": len(json.dumps(call["result"], ensure_ascii=False).encode("utf-8", "replace")),
-                         "reply_bytes": len(json.dumps(_dump(reply), ensure_ascii=False).encode("utf-8", "replace")),
+                         "reply_bytes": sum(transport.sizes) if transport
+                         else len(json.dumps(_dump(reply), ensure_ascii=False).encode("utf-8", "replace")),
                          "fetched_bytes": sum(fetched), "fetches": len(fetched),
                          "seconds": round(statistics.median(times), 6), "same": _same(result, call["result"]),
                          "arms": _arms(reply)})
@@ -85,11 +113,15 @@ def main() -> None:
     ap.add_argument("--label", default="transform")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--min-bytes", type=int, default=0, help="only replay calls whose recorded result is at least this large")
+    ap.add_argument("--http-encoding", default="", choices=("", *http_compression.CODECS),
+                    help="ask for this Content-Encoding on the MCP responses and count them as compressed")
+    ap.add_argument("--learn-link", action="store_true",
+                    help="report round-trip times and probe downloads to the server first (benchmarks/gateway/learn_link.py)")
     args = ap.parse_args()
     with open(args.recording) as fh:
         calls = list(enumerate(json.loads(line) for line in fh))
     calls = [(i, c) for i, c in calls if len(json.dumps(c["result"])) >= args.min_bytes]
-    rows = asyncio.run(replay(calls, args.url, args.label, args.reps))
+    rows = asyncio.run(replay(calls, args.url, args.label, args.reps, args.http_encoding, args.learn_link))
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", newline="") as fh:
