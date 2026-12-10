@@ -34,8 +34,8 @@ BASE64 = 4.0 / 3.0
 # Bytes besides the payload (estimates): a blob arm's descriptor in the tool result, which an inline blob still carries;
 # the GET and the response headers of a link; the `_meta` wrapper with its digest.
 DESCRIPTOR_BYTES = 500
-LINK_OVERHEAD_BYTES = DESCRIPTOR_BYTES + 300
-META_OVERHEAD_BYTES = DESCRIPTOR_BYTES + 150
+LINK_REQUEST_BYTES = 300
+META_WRAPPER_BYTES = 150
 # Building, framing and parsing an inline payload, per byte on the wire, on top of its transfer. From the shaped-link
 # testbed: 840 KB of JSON records took 130 ms longer than a link on a LAN, and a base64 blob in `_meta` stopped beating a
 # link near 500 KB there. JSON records cost far more per byte than a base64 string.
@@ -61,6 +61,20 @@ def _env_float(name: str, default: float) -> float:
         return max(0.0, float(os.environ.get(name, "").strip() or default))
     except ValueError:
         return default
+
+
+def descriptor_bytes() -> int:
+    """FORMAT_DELIVERY_DESCRIPTOR_BYTES: what a blob arm's descriptor adds to the tool result (default DESCRIPTOR_BYTES;
+    the gateway's slim form, TRANSFORM_GATEWAY_SLIM, is about 100)."""
+    return int(_env_float("FORMAT_DELIVERY_DESCRIPTOR_BYTES", DESCRIPTOR_BYTES))
+
+
+def link_overhead_bytes() -> int:
+    return descriptor_bytes() + LINK_REQUEST_BYTES
+
+
+def meta_overhead_bytes() -> int:
+    return descriptor_bytes() + META_WRAPPER_BYTES
 
 
 def inline_max_bytes() -> int:
@@ -103,9 +117,9 @@ def options(hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -
             continue
         size = int(hints[key])
         work = _decode_s(arm, size, json_bytes) + float(encode_s.get(arm, 0.0))
-        seconds = rtt + tx(size + LINK_OVERHEAD_BYTES) + work
-        out.append(Option(arm, "link", size + LINK_OVERHEAD_BYTES, seconds, seconds))
-        inline_size = int(size * BASE64) + META_OVERHEAD_BYTES
+        seconds = rtt + tx(size + link_overhead_bytes()) + work
+        out.append(Option(arm, "link", size + link_overhead_bytes(), seconds, seconds))
+        inline_size = int(size * BASE64) + meta_overhead_bytes()
         if inline_size <= cap:
             seconds = tx(inline_size) + inline_size * meta_ns / 1e9 + work
             out.append(Option(arm, "inline_meta", inline_size, seconds, seconds))
@@ -116,9 +130,9 @@ def options(hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -
         first = int(hints[first_key])
         whole = max(int(hints[blob_key]), int(first * n_rows / chunk_rows))
         work = float(encode_s.get(blob, 0.0))
-        out.append(Option(arm, "stream", whole + LINK_OVERHEAD_BYTES,
-                          rtt + tx(whole + LINK_OVERHEAD_BYTES) + _decode_s(blob, whole, json_bytes) + work,
-                          rtt + tx(first + LINK_OVERHEAD_BYTES) + _decode_s(blob, first, json_bytes) + work * chunk_rows / n_rows))
+        out.append(Option(arm, "stream", whole + link_overhead_bytes(),
+                          rtt + tx(whole + link_overhead_bytes()) + _decode_s(blob, whole, json_bytes) + work,
+                          rtt + tx(first + link_overhead_bytes()) + _decode_s(blob, first, json_bytes) + work * chunk_rows / n_rows))
     return out
 
 
@@ -151,9 +165,9 @@ def text_options(hints: Dict[str, Any], mbps: float, rtt_s: float) -> List[Optio
         if hints.get(key) is None:
             continue
         size = int(hints[key])
-        seconds = rtt + tx(size + LINK_OVERHEAD_BYTES) + work(arm)
-        out.append(Option(arm, "link", size + LINK_OVERHEAD_BYTES, seconds, seconds))
-        inline_size = int(size * BASE64) + META_OVERHEAD_BYTES
+        seconds = rtt + tx(size + link_overhead_bytes()) + work(arm)
+        out.append(Option(arm, "link", size + link_overhead_bytes(), seconds, seconds))
+        inline_size = int(size * BASE64) + meta_overhead_bytes()
         if inline_size <= cap:
             seconds = tx(inline_size) + inline_size * meta_ns / 1e9 + work(arm)
             out.append(Option(arm, "inline_meta", inline_size, seconds, seconds))

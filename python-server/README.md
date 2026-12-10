@@ -44,6 +44,8 @@ MCP endpoint: `http://localhost:8000/mcp/mcp`. The client and sweep scripts are 
 | `FORMAT_TEXT_ARMS_MAX_JSON_BYTES` | `1000000` | tables whose JSON is larger than this (or at most `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES`, which go inline) are not encoded as compressed JSON |
 | `FORMAT_DELIVERY_COST` | off | `1`: one cost model (`delivery_cost.py`) picks the arm and how it is delivered for a table: JSON inline, a blob in `_meta`, a blob behind a link, or a stream, each priced in round trips, transfer, encode and decode. It replaces the inline cutoff above 4,096 bytes and the `FORMAT_INLINE_MAX_BYTES` rule. Text and other bytes are priced the same way: the text itself in the tool result, or the payload raw, gzip, zstd or brotli in `_meta` or behind a link; with `FORMAT_COST_AWARE=1` the codec sizes come from a sample and compression time is counted. The time targets need a link speed and a round-trip time (configured, or learned with `FORMAT_LEARN_LINK=1`); without them the old rules apply. Not used with `use_mab` |
 | `FORMAT_DELIVERY_INLINE_MAX_BYTES` | `1000000` | with `FORMAT_DELIVERY_COST=1`: nothing larger than this is put in a tool result |
+| `FORMAT_DELIVERY_DESCRIPTOR_BYTES` | `500` | with `FORMAT_DELIVERY_COST=1`: the bytes the reply spends describing a delivery, as the cost model prices them |
+| `FORMAT_TRANSPORT_CODEC` | off | compress JSON responses of 500 bytes or more with `Content-Encoding` when the client accepts it (`transport_codec.py`): `zstd`, `br` or `gzip`, or `auto` to choose zstd, brotli, gzip or none for each response of 150 bytes or more by compression time, decompression time and transfer at the link speed (zstd when no link speed is known) |
 | `FORMAT_GENERIC_EXTRACT` | off | for text and JSON results sent with `deliver_result` / `generic_result_auto`: `smaller` sends an embedded array of flat records through the table arms only when that is fewer bytes than the whole result compressed, `always` whenever the split is exact (see "Generic results") |
 | `FORMAT_SELECT_TARGET` | `min_latency` | `min_bytes`, `min_latency` or `min_time_to_first_rows` |
 | `FORMAT_LATENCY_NETWORK_MBPS` | `0` | link rate the latency target assumes; at 0 it falls back to bytes |
@@ -129,6 +131,7 @@ tool name are refused at start.
 | `TRANSFORM_GATEWAY_CONFIG` | unset | path of the config file; without it the gateway has no tools |
 | `TRANSFORM_GATEWAY_PASSTHROUGH` | off | `1`: every result is forwarded unchanged (the baseline in measurements) |
 | `TRANSFORM_GATEWAY_RECORD` | unset | path of a file that gets one JSON line per call: server, tool, arguments, the upstream's result and its time |
+| `TRANSFORM_GATEWAY_SLIM` | off | `1`: a text or JSON part is listed as `{"v": value}` or `{"z": {"k": kind, "c": codec, "n": bytes, "d": base64 or "u": url}}`, in place of the full description of the delivery. Measured with `FORMAT_DELIVERY_DESCRIPTOR_BYTES=100` and `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES=512` |
 
 Recorded runs of MCPMark, MCP-Atlas and DynamicMCPBench are replayed through it by `benchmarks/gateway/` (REPORT.md,
 section 21). Python server only.

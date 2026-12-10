@@ -77,6 +77,7 @@ import cost_model  # noqa: E402
 import delivery_cost  # noqa: E402
 import generic_result  # noqa: E402
 import link_estimator  # noqa: E402
+import transport_codec  # noqa: E402
 import size_predictor  # noqa: E402
 import security  # noqa: E402
 from arms import REGISTRY  # noqa: E402
@@ -4025,6 +4026,8 @@ if _PROFILER_ENABLED:
     _middleware.insert(
         0, Middleware(PyinstrumentMiddleware, out_dir=_PROFILER_OUT_DIR)
     )
+if transport_codec.mode():  # FORMAT_TRANSPORT_CODEC: Content-Encoding on JSON responses, fixed or chosen by cost
+    _middleware.append(Middleware(transport_codec.Compress))
 
 
 app = Starlette(

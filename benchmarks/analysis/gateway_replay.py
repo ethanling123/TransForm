@@ -28,12 +28,14 @@ SETTINGS = (("rules", "selector"), ("rules_inline", "selector + inline rule"), (
             ("model", "delivery cost model"), ("model_cost", "delivery cost model + sampled sizes"))
 HTTP = (("http_gzip", "HTTP gzip"), ("http_zstd", "HTTP zstd"), ("http_br", "HTTP brotli"))
 AGAINST_HTTP = (*HTTP, SETTINGS[2], SETTINGS[4])
-STACKED_BYTES = (("transform_http_zstd", "gateway + HTTP zstd"), ("transform_http_br", "gateway + HTTP brotli"))
+STACKED_BYTES = (("transform_http_zstd", "gateway + HTTP zstd"), ("transform_http_br", "gateway + HTTP brotli"),
+                 ("slim", "slim gateway"), ("slim_http_br", "slim gateway + HTTP brotli"))
+BY_COST = (HTTP[1], HTTP[2], ("http_auto", "HTTP encoding by cost"), SETTINGS[4], ("slim", "slim gateway"))
 STACKED = (HTTP[1], HTTP[2], SETTINGS[4], ("model_cost_http_zstd", "model + sampled sizes + HTTP zstd"),
            ("model_cost_http_br", "model + sampled sizes + HTTP brotli"))
 LEARNED = (("model", "model_learned", "delivery cost model"), ("model_cost", "model_cost_learned", "delivery cost model + sampled sizes"))
 REPEATED = (("passthrough", "forwarded unchanged"), ("http_zstd", "HTTP zstd"), ("http_br", "HTTP brotli"), SETTINGS[2], SETTINGS[4],
-            STACKED[4])
+            STACKED[4], BY_COST[2], BY_COST[4])
 REPEATS = ("", "_r2", "_r3")
 SHAPES = {"lan": (1000, 2), "wan": (50, 80), "cellular": (10, 160)}  # Mbit/s and round trip in ms, as run_gateway_netem.sh shapes them
 CUTOFF = 4096
@@ -229,6 +231,40 @@ def repeats_md(folder: Path, name: str = "claude-sonnet-4_run-1") -> str:
     return "\n".join(lines) if len(lines) > 2 else "not run"
 
 
+def by_cost_md(folder: Path) -> str:
+    """Per recording and link: bytes on the wire and seconds for each setting, against the results forwarded unchanged."""
+    lines = ["| recording | link | forwarded unchanged | " + " | ".join(title for _, title in BY_COST) + " |", "|---|---|---|" + "---|" * len(BY_COST)]
+    for name, recording, _ in PER_SERVER:
+        for link, title in LINKS:
+            path = folder / f"{name}_{link}_passthrough.csv"
+            if not path.exists() or not (folder / f"{name}_{link}_http_auto.csv").exists():
+                continue
+            base = _rows(path)
+            raw, was = sum(_wire(r) for r in base), sum(float(r["seconds"]) for r in base)
+            cells = []
+            for key, _ in BY_COST:
+                rows = _rows(folder / f"{name}_{link}_{key}.csv") if (folder / f"{name}_{link}_{key}.csv").exists() else []
+                seconds = sum(float(r["seconds"]) for r in rows)
+                cells.append(f"{100 * sum(_wire(r) for r in rows) / raw:.1f}%, {seconds:.1f} s ({100 * (seconds / was - 1):+.1f}%)"
+                             if len(rows) == len(base) else "not run")
+            lines.append(f"| {recording} | {title} | {raw:,} bytes, {was:.1f} s | " + " | ".join(cells) + " |")
+    return "\n".join(lines) if len(lines) > 2 else "not run"
+
+
+def encodings_md(folder: Path) -> str:
+    """Which Content-Encoding the server chose for the replies, per recording and link."""
+    lines = ["| recording | link | replies | encoding chosen |", "|---|---|---|---|"]
+    for name, recording, _ in PER_SERVER:
+        for link, title in LINKS:
+            path = folder / f"{name}_{link}_http_auto.csv"
+            if not path.exists():
+                continue
+            rows = _rows(path)
+            counts = Counter(row["http"] or "none" for row in rows)
+            lines.append(f"| {recording} | {title} | {len(rows):,} | " + ", ".join(f"{what} {n:,}" for what, n in counts.most_common()) + " |")
+    return "\n".join(lines) if len(lines) > 2 else "not run"
+
+
 def netem_md(folder: Path, name: str, recording: str, settings: tuple = SETTINGS) -> str:
     head = "| recording | link | results | forwarded unchanged | " + " | ".join(title for _, title in settings) + " |"
     lines = [head, "|---|---|---|---|" + "---|" * len(settings)]
@@ -291,6 +327,8 @@ def main() -> None:
     out["repeats.md"] = repeats_md(folder)
     out["models.md"] = models_md(folder)
     out["sweep.md"] = sweep_md(folder)
+    out["by_cost.md"] = by_cost_md(folder)
+    out["encodings.md"] = encodings_md(folder)
     for file, markdown in out.items():
         (folder / file).write_text(markdown + "\n")
         print(markdown + "\n")

@@ -7,7 +7,7 @@ The gateway must be running in front of benchmarks/gateway/replay_upstream.py wi
 `result_bytes` is the recorded result as JSON, `reply_bytes` the tool reply the gateway sent, `fetched_bytes` what the
 client then downloaded from the data plane, `seconds` the median over the repetitions of call plus fetch plus decode.
 With --http-encoding (benchmarks/gateway/http_compression.py) `reply_bytes` is the HTTP response body of the call as it
-crossed the wire, compressed.
+crossed the wire, compressed, and `http` the Content-Encoding it came with.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from mcp.client.streamable_http import streamable_http_client
 from benchmarks.gateway import http_compression, learn_link
 from client import mcp_client
 
-FIELDS = ("label", "index", "server", "tool", "result_bytes", "reply_bytes", "fetched_bytes", "fetches", "seconds", "same", "arms")
+FIELDS = ("label", "index", "server", "tool", "result_bytes", "reply_bytes", "fetched_bytes", "fetches", "seconds", "same", "arms", "http")
 
 
 def _dump(result) -> dict:
@@ -51,7 +51,11 @@ def _arms(reply) -> str:
         return ""
     sent = []
     for part in [*gateway.get("parts", ()), gateway.get("structured") or {}, gateway.get("content") or {}]:
-        if "delivered" in part:
+        if "v" in part:  # the slim form (TRANSFORM_GATEWAY_SLIM)
+            sent.append("text_inline")
+        elif "z" in part:
+            sent.append((part["z"].get("c") or "raw") + "_blob" + ("+meta" if "d" in part["z"] else ""))
+        elif "delivered" in part:
             sent.append(part["delivered"].get("chosen_format", "?") + ("+meta" if "inline" in part else ""))
         elif "structured_as_text" in part:
             sent.append("copy")
@@ -90,6 +94,7 @@ async def replay(calls: list, url: str, label: str, reps: int, encoding: str = "
                 fetched.clear()
                 if transport:
                     transport.sizes.clear()
+                    transport.encodings.clear()
                 started = time.perf_counter()
                 reply = await session.call_tool(call["tool"], arguments={**(call["arguments"] or {}), "_replay_line": index})
                 result = await mcp_client.open_gateway_result(http, reply)
@@ -101,7 +106,7 @@ async def replay(calls: list, url: str, label: str, reps: int, encoding: str = "
                          else len(json.dumps(_dump(reply), ensure_ascii=False).encode("utf-8", "replace")),
                          "fetched_bytes": sum(fetched), "fetches": len(fetched),
                          "seconds": round(statistics.median(times), 6), "same": _same(result, call["result"]),
-                         "arms": _arms(reply)})
+                         "arms": _arms(reply), "http": " ".join(e for e in transport.encodings if e) if transport else ""})
     return rows
 
 
@@ -113,8 +118,9 @@ def main() -> None:
     ap.add_argument("--label", default="transform")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--min-bytes", type=int, default=0, help="only replay calls whose recorded result is at least this large")
-    ap.add_argument("--http-encoding", default="", choices=("", *http_compression.CODECS),
-                    help="ask for this Content-Encoding on the MCP responses and count them as compressed")
+    ap.add_argument("--http-encoding", default="", choices=("", *http_compression.CODECS, http_compression.AUTO),
+                    help="ask for this Content-Encoding on the MCP responses (auto: whichever the server chooses) and count "
+                         "them as they crossed the wire")
     ap.add_argument("--learn-link", action="store_true",
                     help="report round-trip times and probe downloads to the server first (benchmarks/gateway/learn_link.py)")
     args = ap.parse_args()

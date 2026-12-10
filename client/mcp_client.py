@@ -713,7 +713,21 @@ async def open_gateway_result(client: httpx.AsyncClient, result: Any) -> Any:
     if not isinstance(gateway, dict) or not ("parts" in gateway or "content" in gateway):
         return result
 
+    def sent(part: Dict[str, Any]) -> bool:
+        return "delivered" in part or "v" in part or "z" in part
+
     async def opened(part: Dict[str, Any]) -> Any:
+        if "v" in part:  # TRANSFORM_GATEWAY_SLIM: the value itself
+            return part["v"]
+        if "z" in part:  # or its bytes, in the reply or behind a URL
+            import pyarrow as pa
+
+            packed = part["z"]
+            body = base64.b64decode(packed["d"]) if "d" in packed else await fetch_blob(client, packed["u"])
+            if packed.get("c"):
+                body = pa.Codec(packed["c"]).decompress(body, decompressed_size=int(packed["n"]), asbytes=True)
+            text = body.decode("utf-8")
+            return text if packed["k"] == "text" else json.loads(text)
         data = part["delivered"]
         inline = part.get("inline")
         if inline:
@@ -727,11 +741,11 @@ async def open_gateway_result(client: httpx.AsyncClient, result: Any) -> Any:
 
     structured = gateway.get("structured")
     if structured is not None:
-        structured = await opened(structured) if "delivered" in structured else structured["value"]
+        structured = await opened(structured) if sent(structured) else structured["value"]
     content = await opened(gateway["content"]) if "content" in gateway else []
     for part in gateway.get("parts", ()):
         block = dict(part["block"])
-        if "delivered" in part:
+        if sent(part):
             block["text"] = await opened(part)
         elif "structured_as_text" in part:
             block["text"] = json.dumps(structured, **part["structured_as_text"])

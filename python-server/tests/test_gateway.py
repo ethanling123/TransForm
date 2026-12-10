@@ -28,7 +28,8 @@ import gateway as G  # noqa: E402
 import server_app as S  # noqa: E402
 from client import mcp_client  # noqa: E402
 
-FLAGS = ("TRANSFORM_GATEWAY_PASSTHROUGH", "TRANSFORM_GATEWAY_RECORD","FORMAT_INLINE_MAX_BYTES", "FORMAT_GENERIC_EXTRACT", "FORMAT_TEXT_ARMS", "TRANSFORM_SECURE",
+FLAGS = ("TRANSFORM_GATEWAY_PASSTHROUGH", "TRANSFORM_GATEWAY_RECORD","FORMAT_INLINE_MAX_BYTES", "TRANSFORM_GATEWAY_SLIM",
+         "FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES", "FORMAT_GENERIC_EXTRACT", "FORMAT_TEXT_ARMS", "TRANSFORM_SECURE",
          "PARQUET_COMPRESSION", "ARROW_IPC_COMPRESSION", "FORMAT_LATENCY_NETWORK_MBPS")
 
 ROWS = [{"id": i, "title": f"track {i}", "seconds": 180 + i % 240, "price": 0.99} for i in range(600)]
@@ -149,6 +150,29 @@ class Gateway(unittest.TestCase):
         reply, back = self.call("query")
         self.assertIn("inline", reply.structured_content["gateway"]["parts"][0])
         self.assertEqual(dumped(back), dumped(RESULTS["query"]))
+
+    def test_slim_parts_carry_only_what_the_client_needs(self):
+        os.environ["TRANSFORM_GATEWAY_SLIM"] = "1"
+        full = len(self.call("query")[0].model_dump_json())
+        for name in ("query", "page", "both", "documents", "two_halves"):
+            reply, back = self.call(name)
+            self.assertNotIn("delivered", reply.model_dump_json(), name)
+            self.assertEqual(dumped(back), dumped(RESULTS[name]), name)
+        part = self.call("query")[0].structured_content["gateway"]["parts"][0]
+        self.assertEqual(sorted(part["z"]), ["c", "k", "n", "u"])
+        os.environ["FORMAT_INLINE_MAX_BYTES"] = "1000000"
+        reply, back = self.call("query")
+        self.assertEqual(sorted(reply.structured_content["gateway"]["parts"][0]["z"]), ["c", "d", "k", "n"])
+        self.assertEqual(dumped(back), dumped(RESULTS["query"]))
+        os.environ.pop("TRANSFORM_GATEWAY_SLIM")
+        self.assertLess(len(reply.model_dump_json()), len(self.call("query")[0].model_dump_json()) - 600)
+        self.assertGreater(full, 0)
+
+    def test_slim_with_a_lower_cutoff_compresses_smaller_results(self):
+        os.environ.update(TRANSFORM_GATEWAY_SLIM="1", FORMAT_INLINE_MAX_BYTES="1000000", FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES="1024")
+        reply, back = self.call("small_copy")
+        self.assertLess(len(reply.model_dump_json()), len(RESULTS["small_copy"].model_dump_json()) / 2)
+        self.assertEqual(dumped(back), dumped(RESULTS["small_copy"]))
 
     def test_an_error_is_forwarded_unchanged(self):
         reply, back = self.call("failed")

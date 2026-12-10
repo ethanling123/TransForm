@@ -16,6 +16,10 @@ that is the structured content serialised (servers often send both) is not sent:
 many small blocks goes out as one value, and one with nothing to gain is forwarded unchanged. Errors and
 blocks that are not text pass through. TRANSFORM_GATEWAY_PASSTHROUGH=1 forwards every result unchanged (the baseline).
 TRANSFORM_GATEWAY_RECORD=calls.jsonl appends every call with the upstream's result and time, one JSON object per line.
+TRANSFORM_GATEWAY_SLIM=1 (off by default) replaces the selector's descriptor of each delivered part with the few fields
+the client needs: `v` (the value, when it stays inline) or `z` (kind, codec, uncompressed bytes, and the bytes as base64
+or their URL). With it, FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES can be lowered so smaller results are compressed too, and
+FORMAT_DELIVERY_DESCRIPTOR_BYTES tells the delivery cost model how small the descriptor now is.
 """
 
 from __future__ import annotations
@@ -96,10 +100,25 @@ async def upstreams(config: Dict[str, Dict[str, Any]]):
         yield
 
 
+def slim() -> bool:
+    return os.environ.get("TRANSFORM_GATEWAY_SLIM", "").strip().lower() in ("1", "true", "yes")
+
+
 def _delivered(value: Any) -> Dict[str, Any]:
     result = S.deliver_result(value)
-    part = {"delivered": result.structured_content}
+    data = result.structured_content
     inline = (result.meta or {}).get("transform/inline")
+    if slim() and data["generic"]["kind"] in ("text", "json"):
+        # Only what the client needs to rebuild the value: about 100 bytes where the selector's descriptor is about 800.
+        decode = data["decode"]
+        if decode["transport"] == "inline":
+            return {"v": value}
+        if decode["transport"] in ("inline_meta", "http_blob"):
+            gzipped = decode.get("content_encoding") == "gzip"  # over HTTP the client library undoes this one
+            packed = {"k": data["generic"]["kind"], "c": decode.get("codec") or ("gzip" if gzipped and inline else None),
+                      "n": data["generic"]["bytes"]}
+            return {"z": {**packed, "d": inline["data"]} if inline else {**packed, "u": decode["url"]}}
+    part = {"delivered": data}
     if inline:
         part["inline"] = inline
     return part

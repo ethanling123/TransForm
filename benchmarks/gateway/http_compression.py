@@ -21,6 +21,8 @@ import pyarrow as pa
 CODECS = {"gzip": ("gzip", 6), "zstd": ("zstd", 3), "br": ("brotli", 5)}
 MINIMUM_BYTES = 500
 PATH = "/gateway"
+AUTO = "auto"  # the server chooses per response among the three and none; the client accepts all three
+IDENTITY = "identity"  # no compression asked for: the transport only counts
 
 
 def encode(body: bytes, encoding: str) -> bytes:
@@ -68,10 +70,12 @@ class Compress:
 
 
 def gateway():
+    if os.environ.get("REPLAY_HTTP_ENCODING", "").strip() == AUTO:
+        os.environ["FORMAT_TRANSPORT_CODEC"] = AUTO  # read when the server module builds its middleware
     import gateway as transform_gateway
 
     encoding = os.environ.get("REPLAY_HTTP_ENCODING", "").strip()
-    if not encoding:
+    if not encoding or encoding == AUTO:  # auto is the server's own FORMAT_TRANSPORT_CODEC (python-server/transport_codec.py)
         return transform_gateway.app
     if encoding not in CODECS:
         raise ValueError(f"REPLAY_HTTP_ENCODING must be one of {', '.join(CODECS)}")
@@ -79,22 +83,27 @@ def gateway():
 
 
 class Transport(httpx.AsyncBaseTransport):
-    """Asks for one encoding; `sizes` holds the bytes of each response body as it crossed the wire."""
+    """Asks for one encoding (AUTO: any of the three; IDENTITY: none); `sizes` holds the bytes of each response body as
+    it crossed the wire and `encodings` the Content-Encoding of each ('' for a body sent as it is)."""
 
     def __init__(self, encoding: str):
-        self.encoding, self.inner, self.sizes = encoding, httpx.AsyncHTTPTransport(), []
+        self.accept = ", ".join(CODECS) if encoding == AUTO else encoding
+        self.inner, self.sizes, self.encodings = httpx.AsyncHTTPTransport(), [], []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        request.headers["accept-encoding"] = self.encoding
+        request.headers["accept-encoding"] = self.accept
         response = await self.inner.handle_async_request(request)
-        if response.headers.get("content-encoding") != self.encoding:
+        encoding = response.headers.get("content-encoding", "")
+        if encoding not in CODECS:
             self.sizes.append(int(response.headers.get("content-length", 0)))
+            self.encodings.append("")
             return response
         body = b"".join([chunk async for chunk in response.aiter_raw()])
         await response.aclose()
         self.sizes.append(len(body))
+        self.encodings.append(encoding)
         headers = [(name, value) for name, value in response.headers.raw if name.lower() not in (b"content-encoding", b"content-length")]
-        return httpx.Response(response.status_code, headers=headers, content=decode(body, self.encoding), request=request)
+        return httpx.Response(response.status_code, headers=headers, content=decode(body, encoding), request=request)
 
     async def aclose(self) -> None:
         await self.inner.aclose()

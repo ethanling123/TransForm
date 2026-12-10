@@ -1,0 +1,52 @@
+# BIRD dev between two machines on a shaped link (as compose.yml): the server runs each query and sends the result as
+# JSON, as JSON with Content-Encoding, or through the selector. The BIRD databases come from the volume `bird_data`, which
+# benchmarks/scripts/run_tables_netem.sh fills once from data/dev_20240627. Run by that script.
+services:
+  server:
+    image: transform-netem
+    cap_add: [NET_ADMIN]
+    environment:
+      NETEM_DELAY_MS: ${NETEM_DELAY_MS:-}
+      NETEM_RATE_MBIT: ${NETEM_RATE_MBIT:-}
+      NETEM_LOSS_PCT: ${NETEM_LOSS_PCT:-}
+      TRANSFORM_SCRATCH_DIR: /scratch
+      BIRD_SQLITE_ROOT: ${BIRD_ROOT:-/bird}
+      DISABLE_JSON_CAP: 1
+      FORMAT_LATENCY_NETWORK_MBPS: ${NETEM_RATE_MBIT:-0}
+      FORMAT_LATENCY_RTT_MS: ${FORMAT_LATENCY_RTT_MS:-}
+      FORMAT_COST_AWARE: ${FORMAT_COST_AWARE:-}
+      FORMAT_DELIVERY_COST: ${FORMAT_DELIVERY_COST:-}
+      FORMAT_HINTS_SAMPLE_ROWS: ${FORMAT_HINTS_SAMPLE_ROWS:-0}
+      FORMAT_TRANSPORT_CODEC: ${FORMAT_TRANSPORT_CODEC:-}
+      FORMAT_TEXT_ARMS: 1
+      PARQUET_ENCODING_STRATEGY: data_driven
+    working_dir: /scratch
+    tmpfs: [/scratch]
+    volumes:
+      - bird_data:/bird  # writable: card_games is in WAL mode, which SQLite cannot open on a read-only mount
+    command: ["/opt/server/bin/uvicorn", "server_app:app", "--app-dir", "/app/python-server", "--host", "0.0.0.0",
+              "--port", "8000", "--timeout-keep-alive", "600"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      interval: 2s
+      retries: 30
+  client:
+    image: transform-netem
+    cap_add: [NET_ADMIN]
+    depends_on:
+      server: {condition: service_healthy}
+    environment:
+      NETEM_DELAY_MS: ${NETEM_DELAY_MS:-}
+      NETEM_RATE_MBIT: ${NETEM_RATE_MBIT:-}
+      NETEM_LOSS_PCT: ${NETEM_LOSS_PCT:-}
+      OUT: ${OUT:-tables}
+      TABLE_ARGS: ${TABLE_ARGS:-}
+      PYTHONPATH: /app
+    volumes:
+      - bird_data:/bird:ro
+      - ../../results/tables:/out
+    command: ["sh", "-c", "socat TCP-LISTEN:8000,bind=127.0.0.1,fork,reuseaddr,nodelay TCP:server:8000,nodelay & sleep 1 && exec /opt/client/bin/python -m benchmarks.sweeps.table_transport --dev /bird/dev.json --out /out/$$OUT.csv --label $$OUT $$TABLE_ARGS"]
+volumes:
+  bird_data:
+    external: true
+    name: transform_bird_data
