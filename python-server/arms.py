@@ -1,7 +1,7 @@
 """Arm registry: every way the server can deliver a result, and the encoders behind them.
 
-An arm is (modality, container, codec, level, transport). Selection stays closed: the selector and the bandit only
-see arms with ``selectable=True``; the rest are reachable through the ``fetch_arm`` tool and ``GET /data/{handle}``.
+An arm is (modality, container, codec, level, transport). Selection stays closed: the selector only
+sees arms with ``selectable=True``; the rest are reachable through the ``fetch_arm`` tool and ``GET /data/{handle}``.
 
 This module does not import ``server_app``; the server calls into it.
 """
@@ -188,7 +188,7 @@ for _spec in (
     ArmSpec("gzip_blob", "unstructured", "raw", "blob", codec="gzip"),
     ArmSpec("zstd_blob", "unstructured", "raw", "blob", codec="zstd", level=3),
     ArmSpec("brotli_blob", "unstructured", "raw", "blob", codec="brotli", level=5),
-    # Registered for explicit fetches (fetch_arm, /data); the selector and the bandit never choose them.
+    # Registered for explicit fetches (fetch_arm, /data); the selector never chooses them.
     ArmSpec("parquet_none_blob", "table", "parquet", "blob", codec="none", selectable=False),
     ArmSpec("parquet_gzip_blob", "table", "parquet", "blob", codec="gzip", selectable=False),
     ArmSpec("parquet_lz4_blob", "table", "parquet", "blob", codec="lz4", selectable=False),

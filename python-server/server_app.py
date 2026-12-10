@@ -20,7 +20,6 @@ import contextlib
 import gzip
 import hashlib
 import json
-import mimetypes
 import os
 import re
 import time
@@ -29,8 +28,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlsplit
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -42,22 +40,6 @@ from starlette.middleware import Middleware
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
-
-# Optional security/content libraries
-try:  # python-magic for MIME detection
-    import magic  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - optional dependency
-    magic = None  # type: ignore[assignment]
-
-try:  # PyJWT for session tokens
-    import jwt  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - optional dependency
-    jwt = None  # type: ignore[assignment]
-
-try:  # Fernet for encryption
-    from cryptography.fernet import Fernet  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - optional dependency
-    Fernet = None  # type: ignore[assignment]
 
 # Ensure we import the local python-sdk version of mcp
 import sys
@@ -79,7 +61,6 @@ import generic_result  # noqa: E402
 import link_estimator  # noqa: E402
 import transport_codec  # noqa: E402
 import size_predictor  # noqa: E402
-import security  # noqa: E402
 from arms import REGISTRY  # noqa: E402
 from format_selector import (  # noqa: E402
     OptimizationTarget,
@@ -87,12 +68,6 @@ from format_selector import (  # noqa: E402
     _get_network_mbps,
     get_default_target,
     select_format_with_hints,
-)
-from format_mab import (  # noqa: E402
-    load_mab_state,
-    save_mab_state,
-    select_format_with_mab,
-    record_outcome,
 )
 from hint_reference_table import HintStore  # noqa: E402
 
@@ -141,11 +116,10 @@ class ResultConfig:
     cached_parquet_codec: Optional[Tuple[str, str]] = None
     cached_arrow_ipc_codec: Optional[str] = None
     cached_text_body: Optional[Tuple[bytes, int]] = None  # json_zstd_blob body and its uncompressed size
-    owner: Optional[str] = None  # principal that created this handle (TRANSFORM_SECURE=1)
 
 
 # Simple in-memory registry keyed by UUIDs returned from tools.
-RESULT_REGISTRY: Dict[str, ResultConfig] = security.OwnedRegistry()
+RESULT_REGISTRY: Dict[str, ResultConfig] = {}
 
 
 # Derived (per-format fetch) ids that share a source result's cached buffers, so evicting
@@ -176,7 +150,6 @@ def _inherit_caches(dst_id: str, src_id: Optional[str]) -> None:
 _HINTS_CACHE_BY_KEY_JSON: Dict[str, Dict[str, Any]] = {}
 _HINTS_CACHE_MAX = 512
 _HINT_STORE = HintStore.default()
-_SERVER_MAB_STATE_PATH = Path(os.environ.get("FORMAT_MAB_STATE_PATH", "results/format_mab_state.json"))
 
 
 # ----- Round-2 (F7): bounded payload cache for materialized result_ids ------------
@@ -209,12 +182,12 @@ def _result_cache_max_bytes() -> int:
 def _payload_cache_clear_entry(result_id: str) -> None:
     """Drop cached payload buffers (but keep ResultConfig + cached_hints)."""
     global _PAYLOAD_CACHE_TOTAL_BYTES
-    cfg = RESULT_REGISTRY.raw(result_id)
+    cfg = RESULT_REGISTRY.get(result_id)
     prev = _PAYLOAD_CACHE_LRU.pop(result_id, 0)
     _PAYLOAD_CACHE_TOTAL_BYTES -= prev
     if _PAYLOAD_CACHE_TOTAL_BYTES < 0:
         _PAYLOAD_CACHE_TOTAL_BYTES = 0
-    for target in [cfg] + [RESULT_REGISTRY.raw(d) for d in _DERIVED_BY_SOURCE.pop(result_id, [])]:
+    for target in [cfg] + [RESULT_REGISTRY.get(d) for d in _DERIVED_BY_SOURCE.pop(result_id, [])]:
         if target is not None:
             target.cached_dataframe = None
             target.cached_arrow_table = None
@@ -435,12 +408,6 @@ def _tabular_hints_key(
 def _stable_key_json(key: Dict[str, Any]) -> str:
     return json.dumps(key, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
-# In-memory registry of validated files keyed by validation id
-VALIDATED_FILES: Dict[str, Dict[str, Any]] = {}
-
-# In-memory JWT-style session store: token -> username
-ACTIVE_SESSIONS: Dict[str, str] = {}
-
 # Directory for uploaded Parquet files registered via POST /materialized
 MATERIALIZED_DIR = SCRATCH / "data" / "materialized"
 MATERIALIZED_RAW_DIR = SCRATCH / "data" / "materialized_raw"
@@ -468,95 +435,6 @@ def _json_cells_cap() -> Optional[int]:
         except ValueError:
             pass
     return MAX_JSON_CELLS
-
-
-# ----- File validation helpers ------------------------------------------------------
-
-ALLOWED_MIME_TYPES: Set[str] = {
-    "image/jpeg",
-    "image/png",
-    "image/gif",
-    "image/webp",
-    "audio/wav",
-    "audio/mp3",
-    "video/mp4",
-    "application/pdf",
-}
-
-MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB
-
-
-def _get_file_size(path: Path) -> int:
-    return path.stat().st_size
-
-
-def _read_file_header(path: Path, num_bytes: int) -> bytes:
-    with path.open("rb") as f:
-        return f.read(num_bytes)
-
-
-def _calculate_file_hash(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def _detect_mime_type(path: Path, header: bytes) -> str:
-    if magic is not None:
-        try:
-            detected = magic.from_buffer(header, mime=True)
-            if isinstance(detected, str):
-                return detected
-        except Exception:
-            pass
-
-    guessed, _ = mimetypes.guess_type(path.name)
-    return guessed or "application/octet-stream"
-
-
-def _validate_file_locally(file_path: str, expected_type: Optional[str]) -> Dict[str, Any]:
-    """
-    Blog-style comprehensive file validation:
-    - existence and size check
-    - MIME validation against allowed list
-    - optional exact type match
-    - SHA-256 hash summary
-    """
-
-    path = Path(file_path)
-    if not path.is_file():
-        return {"valid": False, "error": f"File not found: {file_path}"}
-
-    size = _get_file_size(path)
-    if size > MAX_FILE_SIZE_BYTES:
-        return {
-            "valid": False,
-            "error": f"File size {size} exceeds limit {MAX_FILE_SIZE_BYTES}",
-        }
-
-    header = _read_file_header(path, 2048)
-    detected_mime = _detect_mime_type(path, header)
-
-    if detected_mime not in ALLOWED_MIME_TYPES:
-        return {"valid": False, "error": f"MIME type {detected_mime} not allowed"}
-
-    if expected_type and detected_mime != expected_type:
-        return {
-            "valid": False,
-            "error": f"MIME type mismatch: expected {expected_type}, got {detected_mime}",
-        }
-
-    file_hash = _calculate_file_hash(path)
-    return {
-        "valid": True,
-        "details": f"Type: {detected_mime}, Size: {size}, Hash: {file_hash[:16]}",
-        "mime": detected_mime,
-        "size": size,
-        "hash": file_hash,
-        "file_path": str(path),
-    }
 
 
 TPCDS_PARQUET_PATH = os.environ.get("TPCDS_PARQUET_PATH")
@@ -1259,6 +1137,24 @@ def bird_query_json(
     return df.to_dict(orient="records")
 
 
+def _records_text(records: List[Dict[str, Any]]) -> str:
+    import pydantic_core
+
+    return pydantic_core.to_json(records, fallback=str).decode()
+
+
+@mcp.tool(structured_output=False)
+def bird_query_json_once(db_id: str, sql: str, max_rows: int = 500_000) -> str:
+    """bird_query_json with the records in the reply once, as compact JSON text and no structured content."""
+    return _records_text(bird_query_json(db_id, sql, max_rows))
+
+
+@mcp.tool(structured_output=False)
+def large_json_once(n_rows: int, n_cols: int, result_id: Optional[str] = None) -> str:
+    """large_json with the records in the reply once, as compact JSON text and no structured content."""
+    return _records_text(large_json(n_rows, n_cols, result_id))
+
+
 @mcp.tool()
 def bird_query_materialize(
     db_id: str,
@@ -1323,7 +1219,6 @@ def bird_query_auto(
     optimization_target: Optional[str] = None,
     rows_per_chunk: int = 8192,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
     max_rows: int = 500_000,
 ) -> CallToolResult:
     """
@@ -1345,7 +1240,6 @@ def bird_query_auto(
         result_id=rid,
         optimization_target=optimization_target,
         prefer_streaming=prefer_streaming,
-        use_mab=use_mab,
     )
 
 
@@ -1356,7 +1250,6 @@ def bird_query_run_inline(
     optimization_target: Optional[str] = None,
     rows_per_chunk: int = 8192,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
     max_rows: int = 500_000,
 ) -> CallToolResult:
     """
@@ -1436,15 +1329,8 @@ def bird_query_run_inline(
         else:
             text = arms.encode_table_text(table, "json", "zstd", 3)
             hints_for_select["json_zstd_bytes"] = len(text[0])
-    mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
-    plan = _delivery_plan(sel_target, hints_for_select, hints, resolved_rows, rows_per_chunk, use_mab)
-    chosen = (
-        plan.arm
-        if plan is not None
-        else select_format_with_mab(sel_ctx, hints_for_select, mab_state)
-        if use_mab
-        else select_format_with_hints(sel_ctx, hints_for_select)
-    )
+    plan = _delivery_plan(sel_target, hints_for_select, hints, resolved_rows, rows_per_chunk)
+    chosen = plan.arm if plan is not None else select_format_with_hints(sel_ctx, hints_for_select)
 
     # Fast path: inline JSON without a parquet disk write or result_id alloc.
     if chosen == "json":
@@ -1463,7 +1349,7 @@ def bird_query_run_inline(
                 "payload_kind": "tabular",
                 "chosen_format": "json",
                 "optimization_target": sel_target.value,
-                "payload": security.wrap_records(records, "a tool result"),
+                "payload": {"kind": "json", "records": records},
                 "decode": {"encoding": "json_records", "transport": "inline"},
             }
             return CallToolResult(
@@ -1509,7 +1395,6 @@ def bird_query_run_inline(
         result_id=mid,
         optimization_target=optimization_target,
         prefer_streaming=prefer_streaming,
-        use_mab=use_mab,
     )
 
 
@@ -1593,7 +1478,7 @@ def large_parquet_blob(
         "compression": comp,
         "encoding_strategy": enc_strat,
     }
-    _add_arm_fields(descriptor, "parquet_blob", source=result_id)
+    _add_arm_fields(descriptor, "parquet_blob")
 
     return CallToolResult(
         content=[
@@ -1661,7 +1546,7 @@ def large_parquet_stream(
         "compression": comp,
         "encoding_strategy": enc_strat,
     }
-    _add_arm_fields(descriptor, "parquet_stream", source=result_id)
+    _add_arm_fields(descriptor, "parquet_stream")
 
     return CallToolResult(
         content=[
@@ -1724,7 +1609,7 @@ def large_arrow_ipc_blob(
         "n_cols": n_cols,
         "ipc_compression": ipc_comp,
     }
-    _add_arm_fields(descriptor, "arrow_ipc_blob", source=result_id)
+    _add_arm_fields(descriptor, "arrow_ipc_blob")
 
     return CallToolResult(
         content=[
@@ -1791,7 +1676,7 @@ def large_arrow_ipc_stream(
         "rows_per_chunk": rows_per_chunk,
         "ipc_compression": ipc_comp,
     }
-    _add_arm_fields(descriptor, "arrow_ipc_stream", source=result_id)
+    _add_arm_fields(descriptor, "arrow_ipc_stream")
 
     return CallToolResult(
         content=[
@@ -1965,7 +1850,6 @@ def describe_and_fetch_result(
     result_id: Optional[str] = None,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
 ) -> CallToolResult:
     """
     Fused enhanced workflow: format hints + heuristic selection + payload in one MCP call
@@ -1978,7 +1862,6 @@ def describe_and_fetch_result(
         result_id=result_id,
         optimization_target=optimization_target,
         prefer_streaming=prefer_streaming,
-        use_mab=use_mab,
     )
 
 
@@ -2084,19 +1967,19 @@ def _cost_aware_table_arm(result_id: Optional[str], chosen: str, default_bytes: 
 
 
 def _delivery_plan(target: OptimizationTarget, hints_for_select: Dict[str, Any], hints: Dict[str, Any], n_rows: int,
-                   rows_per_chunk: int, use_mab: bool) -> Optional["delivery_cost.Option"]:
+                   rows_per_chunk: int) -> Optional["delivery_cost.Option"]:
     """The delivery cost model's choice of arm and transport for a table, or None to keep the selector's rules
-    (FORMAT_DELIVERY_COST off, the bandit in use, or a time target with no link speed or round-trip time)."""
-    if not delivery_cost.enabled() or use_mab:
+    (FORMAT_DELIVERY_COST off, or a time target with no link speed or round-trip time)."""
+    if not delivery_cost.enabled():
         return None
     priced = {**hints_for_select, "stream_chunk_rows": min(rows_per_chunk, n_rows), "encode_s": hints.get("encode_s")}
     return delivery_cost.choose(target, priced, _get_network_mbps(), _rtt_ms() / 1000.0, n_rows)
 
 
-def _text_delivery_plan(target: OptimizationTarget, hints: Dict[str, Any], cfg: ResultConfig, use_mab: bool) -> Optional["delivery_cost.Option"]:
+def _text_delivery_plan(target: OptimizationTarget, hints: Dict[str, Any], cfg: ResultConfig) -> Optional["delivery_cost.Option"]:
     """The delivery cost model's choice for text or other bytes, or None to keep the selector's rules (as `_delivery_plan`).
     Only UTF-8 text and JSON can be returned as inline text; other payloads keep their blob options."""
-    if not delivery_cost.enabled() or use_mab:
+    if not delivery_cost.enabled():
         return None
     mime = (cfg.raw_mime_type or "").lower()
     is_text = (mime.startswith("text/") or mime == "application/json") and (cfg.raw_charset or "utf-8").lower().replace("-", "") == "utf8"
@@ -2141,7 +2024,6 @@ def large_result_auto(
     result_id: Optional[str] = None,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
     consumer: Optional[str] = None,
 ) -> CallToolResult:
     """
@@ -2182,15 +2064,14 @@ def large_result_auto(
                     sel_target = get_default_target()
             else:
                 sel_target = get_default_target()
-            # Sizes are estimated (not computed exactly) only when the target is latency, the link speed is known and
-            # no bandit is learning from exact sizes; min_bytes keeps exact sizes because it asks for the smallest payload.
-            cost_aware = cost_model.enabled() and sel_target == OptimizationTarget.MIN_LATENCY and not use_mab
+            # Sizes are estimated (not computed exactly) only when the target is latency and the link speed is known;
+            # min_bytes keeps exact sizes because it asks for the smallest payload.
+            cost_aware = cost_model.enabled() and sel_target == OptimizationTarget.MIN_LATENCY
             unstructured = _unstructured_hints(cfg, result_id, cost_aware_mbps=_get_network_mbps() if cost_aware else 0.0)
             sel_ctx = SelectionContext(n_rows=0, n_cols=0, target=sel_target, prefer_streaming=prefer_streaming)
             hints: Dict[str, Any] = unstructured
-            mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
-            chosen = select_format_with_mab(sel_ctx, hints, mab_state) if use_mab else select_format_with_hints(sel_ctx, hints)
-            plan = _text_delivery_plan(sel_target, unstructured, cfg, use_mab)
+            chosen = select_format_with_hints(sel_ctx, hints)
+            plan = _text_delivery_plan(sel_target, unstructured, cfg)
             if plan is not None:
                 chosen = plan.arm
             in_meta = None if plan is None else plan.transport == "inline_meta"
@@ -2207,7 +2088,7 @@ def large_result_auto(
                         "payload_kind": "unstructured",
                         "chosen_format": "text_inline",
                         "optimization_target": sel_target.value,
-                        "payload": security.wrap_text(text, f"result {result_id}"),
+                        "payload": {"kind": "text", "text": text},
                         "decode": {
                             "encoding": "text",
                             "transport": "inline",
@@ -2240,7 +2121,7 @@ def large_result_auto(
                     "payload_kind": "unstructured",
                     "chosen_format": chosen,
                     "optimization_target": sel_target.value,
-                    "payload": _add_arm_fields({"kind": "descriptor", "mode": chosen, "id": new_id, "url": url, "mime_type": mime}, chosen, source=result_id),
+                    "payload": _add_arm_fields({"kind": "descriptor", "mode": chosen, "id": new_id, "url": url, "mime_type": mime}, chosen),
                     "decode": {
                         "encoding": "raw_bytes",
                         "transport": "http_blob",
@@ -2280,7 +2161,7 @@ def large_result_auto(
                     "payload_kind": "unstructured",
                     "chosen_format": "gzip_blob",
                     "optimization_target": sel_target.value,
-                    "payload": _add_arm_fields({"kind": "descriptor", **descriptor}, "gzip_blob", source=result_id),
+                    "payload": _add_arm_fields({"kind": "descriptor", **descriptor}, "gzip_blob"),
                     "decode": {
                         "encoding": "raw_bytes",
                         "transport": "http_blob",
@@ -2319,7 +2200,7 @@ def large_result_auto(
                 "payload_kind": "unstructured",
                 "chosen_format": "raw_blob",
                 "optimization_target": sel_target.value,
-                "payload": _add_arm_fields({"kind": "descriptor", **descriptor}, "raw_blob", source=result_id),
+                "payload": _add_arm_fields({"kind": "descriptor", **descriptor}, "raw_blob"),
                 "decode": {
                     "encoding": "raw_bytes",
                     "transport": "http_blob",
@@ -2384,12 +2265,11 @@ def large_result_auto(
                 src_cfg.cached_text_body = arms.encode_table_text(_resolve_arrow_table(src_cfg), "json", "zstd", 3)
             hints_for_select["json_zstd_bytes"] = len(src_cfg.cached_text_body[0])
 
-    mab_state = load_mab_state(_SERVER_MAB_STATE_PATH) if use_mab else None
-    plan = _delivery_plan(sel_target, hints_for_select, hints, resolved_rows, rows_per_chunk, use_mab)
+    plan = _delivery_plan(sel_target, hints_for_select, hints, resolved_rows, rows_per_chunk)
     if plan is not None:
         chosen = plan.arm
     else:
-        chosen = select_format_with_mab(sel_ctx, hints_for_select, mab_state) if use_mab else select_format_with_hints(sel_ctx, hints_for_select)
+        chosen = select_format_with_hints(sel_ctx, hints_for_select)
     in_meta = None if plan is None else plan.transport == "inline_meta"
 
     if chosen == "json_zstd_blob" and "json_zstd_bytes" in hints_for_select:
@@ -2420,7 +2300,7 @@ def large_result_auto(
                 "payload_kind": "tabular",
                 "chosen_format": "json",
                 "optimization_target": sel_target.value,
-                "payload": security.wrap_records(records, f"result {result_id}" if result_id else "a tool result"),
+                "payload": {"kind": "json", "records": records},
                 "decode": {"encoding": "json_records", "transport": "inline"},
             }
             return CallToolResult(
@@ -2562,7 +2442,7 @@ def record_format_outcome(
     rtt_s: Optional[float] = None,
 ) -> CallToolResult:
     """
-    Update server-side MAB state with an observed outcome.
+    Report an observed outcome (bytes and time of a download) to the server's link estimate.
 
     `rtt_s` is a round-trip time the client measured; with FORMAT_LEARN_LINK=1 the inline rule uses the learned value
     when FORMAT_LATENCY_RTT_MS is not set.
@@ -2570,21 +2450,6 @@ def record_format_outcome(
     This keeps the "one MCP round trip" property of large_result_auto intact:
     the outcome reporting is optional and typically used by benchmarking.
     """
-    try:
-        target = OptimizationTarget(optimization_target.strip().lower())
-    except ValueError:
-        target = get_default_target()
-
-    ctx = SelectionContext(n_rows=n_rows, n_cols=n_cols, target=target)
-    outcome: Dict[str, Any] = {
-        "bytes": bytes,
-        "latency_s": latency_s,
-        "time_to_first_rows_s": time_to_first_rows_s,
-    }
-
-    mab_state = load_mab_state(_SERVER_MAB_STATE_PATH)
-    record_outcome(ctx, format_used=format_used, outcome=outcome, mab_state=mab_state)
-    save_mab_state(mab_state, _SERVER_MAB_STATE_PATH)
     link_estimator.observe(bytes, latency_s)
     link_estimator.observe_rtt(rtt_s)
 
@@ -2593,349 +2458,8 @@ def record_format_outcome(
         structured["link_mbps_estimate"] = link_estimator.estimate_mbps()
         structured["link_rtt_ms_estimate"] = link_estimator.estimate_rtt_ms()
     return CallToolResult(
-        content=[TextContent(type="text", text="Outcome recorded to server MAB state.")],
+        content=[TextContent(type="text", text="Outcome recorded.")],
         structured_content=structured,
-    )
-
-
-@mcp.tool()
-def validate_file(file_path: str, expected_type: Optional[str] = None) -> CallToolResult:
-    """
-    Validate a local file before use (blog-style file validation).
-
-    This runs size, MIME, and hash checks. On success, it registers a
-    validation id and returns a validated:// URI that can be used with
-    the validated-file resource.
-
-    Args:
-        file_path: Path to the local file on disk.
-        expected_type: Optional expected MIME type (e.g. image/png).
-    """
-
-    result = _validate_file_locally(file_path, expected_type)
-    if not result.get("valid"):
-        return CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text=f"File validation failed: {result.get('error')}",
-                )
-            ],
-            structured_content=result,
-        )
-
-    validation_id = str(uuid.uuid4())
-    VALIDATED_FILES[validation_id] = result
-
-    validated_uri = f"validated://{validation_id}"
-    descriptor: Dict[str, Any] = {
-        "valid": True,
-        "validation_id": validation_id,
-        "validated_uri": validated_uri,
-        "details": result.get("details", ""),
-        "mime": result.get("mime"),
-        "size": result.get("size"),
-        "hash_prefix": str(result.get("hash", ""))[:16],
-    }
-
-    return CallToolResult(
-        content=[
-            TextContent(
-                type="text",
-                text=f"File validation passed: {descriptor['details']}",
-            )
-        ],
-        structured_content=descriptor,
-    )
-
-
-@mcp.resource("validated://{validation_id}")
-def read_validated_file(validation_id: str) -> bytes:
-    """
-    Resource reader that only exposes files that passed validate_file.
-
-    The client should first call validate_file, then use the returned
-    validated://{validation_id} URI with this resource.
-    """
-
-    meta = VALIDATED_FILES.get(validation_id)
-    if not meta:
-        raise ValueError("Access denied: file not validated or unknown validation id")
-
-    file_path = meta.get("file_path")
-    if not file_path:
-        raise ValueError("Access denied: missing file path metadata")
-
-    path = Path(str(file_path))
-    if not path.is_file():
-        raise ValueError("Access denied: validated file no longer exists")
-
-    return path.read_bytes()
-
-
-# ----- JWT-style access control tools ----------------------------------------------
-
-JWT_SECRET_ENV = "MCP_JWT_SECRET"
-JWT_ALG = "HS256"
-SESSION_TTL_SECONDS = 3600
-
-
-def _require_jwt_lib() -> None:
-    if jwt is None:  # pragma: no cover - optional dependency
-        raise RuntimeError("PyJWT is not installed; install PyJWT to use auth tools.")
-
-
-def _get_jwt_secret() -> str:
-    secret = os.environ.get(JWT_SECRET_ENV)
-    if not secret:
-        raise RuntimeError(
-            f"{JWT_SECRET_ENV} is not set; configure a secret key to use auth tools."
-        )
-    return secret
-
-
-def _create_session_token(username: str) -> str:
-    _require_jwt_lib()
-    secret = _get_jwt_secret()
-    now = int(time.time())
-    payload = {
-        "username": username,
-        "iat": now,
-        "exp": now + SESSION_TTL_SECONDS,
-    }
-    token = jwt.encode(payload, secret, algorithm=JWT_ALG)  # type: ignore[arg-type]
-    ACTIVE_SESSIONS[token] = username
-    return token
-
-
-def _verify_session_token(token: str) -> bool:
-    _require_jwt_lib()
-    secret = _get_jwt_secret()
-    try:
-        payload = jwt.decode(token, secret, algorithms=[JWT_ALG])  # type: ignore[arg-type]
-    except Exception:
-        return False
-
-    if token not in ACTIVE_SESSIONS:
-        return False
-
-    exp = payload.get("exp")
-    if isinstance(exp, (int, float)) and exp <= time.time():
-        return False
-
-    return True
-
-
-def _get_username_from_token(token: str) -> Optional[str]:
-    return ACTIVE_SESSIONS.get(token)
-
-
-def _validate_credentials(username: str, credentials: str) -> bool:
-    """
-    Extremely simple credential check for demo purposes.
-
-    In real deployments, integrate with your identity provider.
-    """
-
-    env_user = os.environ.get("MCP_DEMO_USERNAME", "demo")
-    env_pass = os.environ.get("MCP_DEMO_PASSWORD", "password")
-    return username == env_user and credentials == env_pass
-
-
-def _check_resource_permission(username: str, resource: str, operation: str) -> bool:
-    """
-    Simple RBAC: demo user can do anything, others read-only on /public/.
-    """
-
-    if username == os.environ.get("MCP_DEMO_USERNAME", "demo"):
-        return True
-
-    if resource.startswith("/public/") and operation == "read":
-        return True
-
-    return False
-
-
-@mcp.tool()
-def authenticate_client(username: str, credentials: str) -> CallToolResult:
-    """
-    Blog-style authenticate_client: issue a short-lived session token (JWT).
-
-    The token can then be passed to access_protected_resource for
-    fine-grained authorization at the MCP tool layer.
-    """
-
-    if not _validate_credentials(username, credentials):
-        return CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text="Authentication failed",
-                )
-            ],
-            structured_content={"authenticated": False},
-        )
-
-    token = _create_session_token(username)
-    return CallToolResult(
-        content=[
-            TextContent(
-                type="text",
-                text=f"Authentication successful. Session token: {token}",
-            )
-        ],
-        structured_content={"authenticated": True, "session_token": token},
-    )
-
-
-@mcp.tool()
-def access_protected_resource(
-    session_token: str,
-    resource_path: str,
-    operation: str = "read",
-) -> CallToolResult:
-    """
-    Blog-style access_protected_resource using JWT + simple RBAC.
-    """
-
-    if not _verify_session_token(session_token):
-        return CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text="Access denied: invalid session token",
-                )
-            ],
-            structured_content={"authorized": False},
-        )
-
-    username = _get_username_from_token(session_token) or "<unknown>"
-    if not _check_resource_permission(username, resource_path, operation):
-        return CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text=(
-                        f"Access denied: insufficient permissions for {operation} "
-                        f"on {resource_path}"
-                    ),
-                )
-            ],
-            structured_content={"authorized": False, "username": username},
-        )
-
-    return CallToolResult(
-        content=[
-            TextContent(
-                type="text",
-                text=f"Access granted for {operation} on {resource_path}",
-            )
-        ],
-        structured_content={"authorized": True, "username": username},
-    )
-
-
-# ----- Data privacy tools (PII + encryption) ---------------------------------------
-
-PII_PATTERNS: Dict[str, re.Pattern[str]] = {
-    "ssn": re.compile(r"\\b\\d{3}-\\d{2}-\\d{4}\\b"),
-    "email": re.compile(
-        r"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Z|a-z]{2,}\\b",
-        re.IGNORECASE,
-    ),
-    "phone": re.compile(r"\\b\\d{3}-\\d{3}-\\d{4}\\b"),
-    "credit_card": re.compile(
-        r"\\b\\d{4}[-\\s]?\\d{4}[-\\s]?\\d{4}[-\\s]?\\d{4}\\b",
-    ),
-}
-
-FERNET_KEY_ENV = "MCP_ENCRYPTION_KEY"
-
-
-def _get_fernet() -> Fernet:
-    if Fernet is None:  # pragma: no cover - optional dependency
-        raise RuntimeError(
-            "cryptography is not installed; install cryptography to use encryption tools."
-        )
-
-    key = os.environ.get(FERNET_KEY_ENV)
-    if not key:
-        # For demo purposes we lazily generate a key if not set.
-        generated = Fernet.generate_key()
-        os.environ[FERNET_KEY_ENV] = generated.decode("utf-8")
-        key_bytes = generated
-    else:
-        key_bytes = key.encode("utf-8")
-
-    return Fernet(key_bytes)
-
-
-@mcp.tool()
-def scan_for_pii(text_content: str) -> CallToolResult:
-    """
-    Blog-style PII scanner: detect common PII patterns and return a sanitized summary.
-    """
-
-    findings: Dict[str, int] = {}
-    for pii_type, pattern in PII_PATTERNS.items():
-        matches = pattern.findall(text_content)
-        if matches:
-            findings[pii_type] = len(matches)
-
-    if not findings:
-        return CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text="No PII detected in content",
-                )
-            ],
-            structured_content={"pii_found": False, "findings": {}},
-        )
-
-    sanitized_text = text_content
-    for pii_type, pattern in PII_PATTERNS.items():
-        if pii_type in findings:
-            sanitized_text = pattern.sub(
-                f"[REDACTED_{pii_type.upper()}]", sanitized_text
-            )
-
-    return CallToolResult(
-        content=[
-            TextContent(
-                type="text",
-                text=f"PII detected and sanitized. Found: {list(findings.keys())}",
-            )
-        ],
-        structured_content={
-            "pii_found": True,
-            "findings": findings,
-            "sanitized_text": sanitized_text,
-        },
-    )
-
-
-@mcp.tool()
-def encrypt_sensitive_data(data_content: str) -> CallToolResult:
-    """
-    Blog-style encrypt_sensitive_data using Fernet symmetric encryption.
-    """
-
-    fernet = _get_fernet()
-    encrypted = fernet.encrypt(data_content.encode("utf-8"))
-    encrypted_b64 = encrypted.decode("utf-8", errors="ignore")
-
-    return CallToolResult(
-        content=[
-            TextContent(
-                type="text",
-                text=f"Data encrypted successfully. Length: {len(encrypted)} bytes",
-            )
-        ],
-        structured_content={
-            "encrypted": encrypted_b64,
-            "length": len(encrypted),
-        },
     )
 
 
@@ -3348,7 +2872,7 @@ def _cached_blob(spec: "arms.ArmSpec", cfg: ResultConfig) -> Optional[bytes]:
     return None
 
 
-def _add_arm_fields(descriptor: Dict[str, Any], arm: str, source: Optional[str] = None) -> Dict[str, Any]:
+def _add_arm_fields(descriptor: Dict[str, Any], arm: str) -> Dict[str, Any]:
     """Add the registry fields to a descriptor in place; existing fields are left alone.
 
     size and digest are included only when the encoded bytes are already in memory, so a tool call never encodes.
@@ -3364,50 +2888,7 @@ def _add_arm_fields(descriptor: Dict[str, Any], arm: str, source: Optional[str] 
     if cached is not None:
         descriptor["size"] = len(cached)
         descriptor["digest"] = hashlib.sha256(cached).hexdigest()
-    if security.enabled():
-        descriptor["grant"] = _grant(descriptor, spec, cfg, source or descriptor["id"])
     return descriptor
-
-
-_RAW_DIGESTS: Dict[Path, str] = {}
-_WIRE_DIGESTS: Dict[str, str] = {}
-
-
-def _integrity(handle: str, spec: "arms.ArmSpec", cfg: ResultConfig) -> Tuple[Optional[str], Optional[str]]:
-    """(digest, scope) the client can check, or (None, None) for an arm with no single body to hash (streams).
-
-    Raw byte arms share one digest of the original bytes, hashed once per file, so no codec has to run at mint time; the client
-    checks it after decompressing. Every other blob arm is hashed over the response body, which may need the payload encoded
-    now if registration has not already done it.
-    """
-    if spec.transport != "blob":
-        return None, None
-    if spec.container == "raw" and spec.name not in arms.MEDIA_TRANSFORMS:
-        digest = _RAW_DIGESTS.get(cfg.raw_path)
-        if digest is None:
-            digest = _RAW_DIGESTS[cfg.raw_path] = hashlib.sha256(cfg.raw_path.read_bytes()).hexdigest()
-        return digest, "raw"
-    digest = _WIRE_DIGESTS.get(handle)
-    if digest is None:
-        if spec.name in arms.MEDIA_TRANSFORMS:
-            body = _serve_media_arm(cfg, spec).body
-        elif spec.name == "parquet_blob":
-            body = _parquet_blob_data(cfg, handle)
-        elif spec.name == "arrow_ipc_blob":
-            body = _ipc_blob_data(cfg, handle)
-        else:
-            body = _serve_table_codec_arm(cfg, spec).body
-        digest = _WIRE_DIGESTS[handle] = hashlib.sha256(body).hexdigest()
-    return digest, "wire"
-
-
-def _grant(descriptor: Dict[str, Any], spec: "arms.ArmSpec", cfg: ResultConfig, source: str) -> Dict[str, Any]:
-    digest, scope = _integrity(descriptor["id"], spec, cfg)
-    return security.sign_grant({
-        "v": 1, "source": source, "id": descriptor["id"], "arm": spec.name,
-        "path": urlsplit(descriptor["url"]).path, "digest": digest, "digest_of": scope,
-        "principal": security.current_principal.get(), "exp": int(time.time()) + security.ttl_seconds(),
-    })
 
 
 def _serve_table_codec_arm(cfg: ResultConfig, spec: "arms.ArmSpec") -> Response:
@@ -3487,12 +2968,6 @@ def list_arms() -> CallToolResult:
     )
 
 
-@mcp.tool()
-def signing_public_key() -> Dict[str, Any]:
-    """The Ed25519 public key (base64) that signs descriptor grants when TRANSFORM_SECURE=1; a client pins it to verify them."""
-    return {"secure": security.enabled(), "public_key": security.public_key_b64() if security.enabled() else None}
-
-
 async def ping_endpoint(request) -> Response:
     """An empty reply on the data plane, for a client to time one round trip (see client.mcp_client.measure_rtt)."""
     return Response(status_code=204)
@@ -3553,7 +3028,7 @@ def fetch_arm(arm: str, result_id: str) -> CallToolResult:
             route = {"raw_blob": "raw", "gzip_blob": "raw-gzip", "zstd_blob": "raw-zstd", "brotli_blob": "raw-brotli"}[arm]
             descriptor = {"mode": arm, "id": new_id, "url": _url(f"/{route}/{new_id}"),
                           "mime_type": src.raw_mime_type or "application/octet-stream"}
-    _add_arm_fields(descriptor, arm, source=result_id)
+    _add_arm_fields(descriptor, arm)
     return CallToolResult(
         content=[TextContent(type="text", text=f"{arm} descriptor: {descriptor['data_url']}")],
         structured_content=descriptor,
@@ -3748,7 +3223,6 @@ def deliver_result(
     value: Any,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
     result_id: Optional[str] = None,
 ) -> CallToolResult:
     """
@@ -3773,7 +3247,7 @@ def deliver_result(
             structured_content={
                 "payload_kind": "unstructured",
                 "chosen_format": "text_inline" if as_text else "json",
-                "payload": security.wrap_text(value, "a tool result") if as_text else security.wrap_records(value, "a tool result"),
+                "payload": {"kind": "text", "text": value} if as_text else {"kind": "json", "records": value},
                 "decode": {"encoding": "text" if as_text else "json", "transport": "inline"},
                 "generic": info,
             },
@@ -3786,18 +3260,18 @@ def deliver_result(
     split = found.extraction
     if split is not None and (mode == "always" or _split_is_smaller(split, found.raw)):
         part = large_result_auto(0, 0, result_id=_register_arrow_table(split.table), optimization_target=optimization_target,
-                                 prefer_streaming=prefer_streaming, use_mab=use_mab)
+                                 prefer_streaming=prefer_streaming)
         # The inline json arm builds its records with pandas, where a null in a float column becomes NaN: send the result whole.
         if (part.structured_content or {}).get("chosen_format") != "json":
             return with_info(part, {
                 **info, "kind": "json_records", "pointer": split.pointer, "rows": split.table.num_rows,
-                "envelope": security.wrap_records(split.envelope, "a tool result"), "text_style": split.style,
+                "envelope": {"kind": "json", "records": split.envelope}, "text_style": split.style,
                 "array_bytes": split.array_bytes, "envelope_bytes": split.envelope_bytes,
             })
     if result_id is None:
         result_id = _register_raw_bytes(found.raw, "text/plain" if found.kind == "text" else "application/json")
     whole = large_result_auto(0, 0, result_id=result_id, optimization_target=optimization_target,
-                              prefer_streaming=prefer_streaming, use_mab=use_mab)
+                              prefer_streaming=prefer_streaming)
     return with_info(whole, info)
 
 
@@ -3806,7 +3280,6 @@ def generic_result_auto(
     result_id: str,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
 ) -> CallToolResult:
     """
     `deliver_result` for a payload registered with POST /materialized-raw: `application/json` is delivered as the JSON value
@@ -3825,9 +3298,9 @@ def generic_result_auto(
             text = None
     if text is None:
         return large_result_auto(0, 0, result_id=result_id, optimization_target=optimization_target,
-                                 prefer_streaming=prefer_streaming, use_mab=use_mab)
+                                 prefer_streaming=prefer_streaming)
     parsed = generic_result.parse(text) if mime == "application/json" else None
-    return deliver_result(text if parsed is None else parsed, optimization_target, prefer_streaming, use_mab, result_id=result_id)
+    return deliver_result(text if parsed is None else parsed, optimization_target, prefer_streaming, result_id=result_id)
 
 # ----- Authentication (API key / Bearer token) -----------------------------------
 # When MCP_API_KEY is set, all requests must include: Authorization: Bearer <MCP_API_KEY>
@@ -3840,7 +3313,7 @@ def _origin() -> str:
 
 
 def _url(path: str) -> str:
-    return _origin() + security.signed(path)
+    return _origin() + path
 
 
 class BearerAuthMiddleware:
@@ -3856,10 +3329,6 @@ class BearerAuthMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
-            return
-
-        if security.enabled():
-            await self._call_secure(scope, receive, send)
             return
 
         if self._expected_key is None or self._expected_key == "":
@@ -3882,34 +3351,6 @@ class BearerAuthMiddleware:
             return
 
         await self.app(scope, receive, send)
-
-    async def _call_secure(self, scope: Scope, receive: Receive, send: Send) -> None:
-        keys = security.load_keys()
-        principal = security.ANONYMOUS
-        if keys:
-            auth_header = dict(scope.get("headers", [])).get(b"authorization", b"").decode("latin-1").strip()
-            if not auth_header.lower().startswith("bearer "):
-                await self._send_401(send, "Missing or invalid Authorization header")
-                return
-            principal = security.principal_for(auth_header[7:].strip(), keys)
-            if principal is None:
-                await self._send_401(send, "Invalid API key")
-                return
-        if security.is_data_path(scope["path"]):
-            problem = security.verify(scope["path"], scope.get("query_string", b""), principal)
-            if problem:
-                await self._send_403(send, problem)
-                return
-        reset = security.current_principal.set(principal)
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            security.current_principal.reset(reset)
-
-    async def _send_403(self, send: Send, detail: str) -> None:
-        body = json.dumps({"error": "forbidden", "detail": f"link rejected: {detail}"}).encode("utf-8")
-        await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
-        await send({"type": "http.response.body", "body": body})
 
     async def _send_401(self, send: Send, detail: str) -> None:
         body = json.dumps({"error": "unauthorized", "detail": detail}).encode("utf-8")

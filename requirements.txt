@@ -4,4 +4,3 @@ google-auth
 pyarrow
 Pillow==12.3.0
 duckdb
-cryptography==50.0.2

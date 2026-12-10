@@ -113,6 +113,34 @@ def repeats_md(folder: Path, prefix: str = "") -> str:
     return "\n".join(lines) if len(lines) > 2 else "not run"
 
 
+ONCE = (("json", "records twice (the MCP library)"), ("jsononce_http_zstd", "once + HTTP zstd"), ("jsononce_http_br", "once + HTTP brotli"),
+        ("selector", "selector"), ("model_cost", "delivery cost model + sampled sizes"))
+
+
+def once_md(folder: Path, prefix: str = "") -> str:
+    """Seconds and bytes against a JSON reply that carries the records once, as compact text."""
+    lines = ["| link | queries | | JSON, records once | " + " | ".join(title for _, title in ONCE) + " |", "|---|---|---|---|" + "---|" * len(ONCE)]
+    for link, title in LINKS:
+        runs = {}
+        for key in ("jsononce", *(key for key, _ in ONCE)):
+            path = folder / f"{prefix}{link}_{key}.csv"
+            if path.exists():
+                with open(path, newline="") as fh:
+                    runs[key] = {(row["question_id"], row.get("rep", "")): row for row in csv.DictReader(fh)}
+        if "jsononce" not in runs:
+            continue
+        common = set.intersection(*(set(rows) for rows in runs.values()))
+        for label, floor in (("all", 0), ("reply over 1 MB", 1_000_000)):
+            keep = [q for q in common if int(runs["jsononce"][q]["reply_bytes"]) > floor]
+            if not keep or (floor and len(keep) == len(common)):
+                continue
+            for what, value, cell in (("seconds", _seconds, _time), ("bytes", _wire, _share)):
+                was = sum(value(runs["jsononce"][q]) for q in keep)
+                cells = [cell(sum(value(runs[key][q]) for q in keep), was) if key in runs else "not run" for key, _ in ONCE]
+                lines.append(f"| {title} | {label} ({len(keep):,}) | {what} | {cell(was, None)} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) if len(lines) > 2 else "not run"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--folder", default="results/tables")
@@ -127,6 +155,8 @@ def main() -> None:
         out[f"{prefix}bytes.md"] = _table(folder, _wire, _share, prefix, groups, what)
         out[f"{prefix}chosen.md"] = chosen_md(folder, prefix)
     out["repeats.md"] = repeats_md(folder)
+    for prefix in ("", "tpcds_", "live_"):
+        out[f"{prefix}once.md"] = once_md(folder, prefix)
     for file, markdown in out.items():
         (folder / file).write_text(markdown + "\n")
         print(f"{file}\n{markdown}\n")

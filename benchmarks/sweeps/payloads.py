@@ -25,8 +25,7 @@ from pathlib import Path
 import httpx
 import pyarrow as pa
 
-from client.mcp_client import connect
-from client.verify import open_payload
+from client.mcp_client import connect, open_payload
 
 MIME = {".png": "image/png", ".wav": "audio/wav", ".json": "application/json", ".csv": "text/csv", ".md": "text/markdown",
         ".txt": "text/plain", ".java": "text/x-java"}

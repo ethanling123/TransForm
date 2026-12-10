@@ -113,7 +113,7 @@ class HintStore:
     def record_outcome(self, key: dict[str, Any], outcome: dict[str, Any]) -> None:
         """
         Store an observed outcome (bytes/latency/ttfr etc.) so later tooling can
-        update the reference table, calibrations, or MAB state.
+        update the reference table or calibrations.
         """
         key_json = _stable_key_json(key)
         outcome_json = json.dumps(outcome, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

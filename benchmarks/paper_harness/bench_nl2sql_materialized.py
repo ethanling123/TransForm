@@ -342,7 +342,6 @@ async def bench_one_result(
             result_id=result_id,
             optimization_target=target.value,
             prefer_streaming=False,
-            use_mab=False,
         )
         chosen = str(auto.get("chosen_format") or "")
         metrics["server_auto_chosen_format"] = chosen
@@ -376,7 +375,7 @@ async def bench_one_result(
         metrics["server_auto_time_to_first_rows_s"] = time_to_first
         metrics["server_auto_bytes"] = bytes_read
 
-        # Optionally update server-side MAB state from this measurement.
+        # Report this measurement to the server (feeds its link estimate).
         if chosen and bytes_read is not None:
             await call_record_format_outcome(
                 session,

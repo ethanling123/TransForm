@@ -48,6 +48,7 @@ run() {  # profile delay rate loss setting
   esac
   case $setting in
     json) TABLE_ARGS="$TABLE_ARGS --mode json" ;;
+    jsononce) TABLE_ARGS="$TABLE_ARGS --mode jsononce" ;;
     selector) TABLE_ARGS="$TABLE_ARGS --mode selector" ;;
     model_cost) export FORMAT_DELIVERY_COST=1 FORMAT_COST_AWARE=1 FORMAT_LATENCY_RTT_MS=$((2 * $2)) TABLE_ARGS="$TABLE_ARGS --mode selector" ;;
     *) echo "unknown setting $5" >&2; exit 1 ;;

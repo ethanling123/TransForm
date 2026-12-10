@@ -14,8 +14,7 @@ import hashlib
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Dict, Iterable, Optional
-from urllib.parse import urlsplit
+from typing import Any, AsyncIterator, Dict, Optional
 
 # Normalized hints dict for server-side format selection responses
 FormatHints = Dict[str, Any]
@@ -33,42 +32,9 @@ MCP_API_KEY_ENV = "MCP_API_KEY"
 DEFAULT_MCP_URL = "http://localhost:8000/mcp/mcp"
 
 
-class ForeignOriginError(Exception):
-    """A request to an origin the client was not configured to talk to (descriptor URLs are untrusted input)."""
-
-
-_LOOPBACK = ("localhost", "127.0.0.1", "[::1]")
-
-
-def _origin(url: str) -> tuple:
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    host = f"[{host}]" if ":" in host else host
-    return parts.scheme, host, parts.port or (443 if parts.scheme == "https" else 80)
-
-
-def allowed_origins(base_url: str, extra: Iterable[str] = ()) -> set:
-    """Origins the client may contact: the MCP server's, any in `extra` or TRANSFORM_ALLOWED_ORIGINS, and, for a loopback
-    server, the other loopback spellings of it (the Python server writes `localhost` into the URLs it mints)."""
-    allowed = {_origin(base_url)}
-    scheme, host, port = _origin(base_url)
-    if host in _LOOPBACK:
-        allowed |= {(scheme, h, port) for h in _LOOPBACK}
-    configured = [o for o in os.environ.get("TRANSFORM_ALLOWED_ORIGINS", "").split(",") if o.strip()]
-    allowed |= {_origin(o.strip()) for o in [*extra, *configured]}
-    return allowed
-
-
-def _strict_default() -> bool:
-    return os.environ.get("TRANSFORM_SECURE", "").strip().lower() in ("1", "true", "yes")
-
-
-def _origin_guard(allowed: set):
-    async def refuse_foreign(request: httpx.Request) -> None:
-        if _origin(str(request.url)) not in allowed:
-            raise ForeignOriginError(f"refusing to contact {request.url.scheme}://{request.url.netloc.decode()}: "
-                                     f"not the MCP server's origin")
-    return refuse_foreign
+def open_payload(payload: Dict[str, Any]) -> Any:
+    """The text or records of an inline payload."""
+    return payload["text"] if payload["kind"] == "text" else payload["records"]
 
 
 def _unwrap_structured_content(data: Any) -> Any:
@@ -90,24 +56,17 @@ def _auth_headers(api_key: Optional[str]) -> Dict[str, str]:
 async def connect(
     base_url: str = DEFAULT_MCP_URL,
     api_key: Optional[str] = None,
-    strict_origins: Optional[bool] = None,
-    extra_origins: Iterable[str] = (),
 ):
     """
     Connect to the MCP server. Use as: async with connect() as (session, client): ...
 
     When MCP_API_KEY is set (or api_key is passed), the client sends
     Authorization: Bearer <key> on MCP and on blob/stream fetches.
-
-    With strict_origins (default: on when TRANSFORM_SECURE=1) the returned client raises ForeignOriginError instead of
-    sending a request, and so also the key, to any origin other than the MCP server's (see allowed_origins).
     """
     headers = _auth_headers(api_key)
-    strict = _strict_default() if strict_origins is None else strict_origins
-    hooks = {"request": [_origin_guard(allowed_origins(base_url, extra_origins))]} if strict else {}
 
     if headers:
-        async with httpx.AsyncClient(headers=headers, event_hooks=hooks) as http_client:
+        async with httpx.AsyncClient(headers=headers) as http_client:
             async with streamable_http_client(base_url, http_client=http_client) as (
                 read_stream,
                 write_stream,
@@ -120,7 +79,7 @@ async def connect(
         async with streamable_http_client(base_url) as (read_stream, write_stream, *_rest):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
-                async with httpx.AsyncClient(event_hooks=hooks) as client:
+                async with httpx.AsyncClient() as client:
                     yield session, client
 
 
@@ -335,7 +294,6 @@ async def call_large_result_auto(
     result_id: Optional[str] = None,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
 ) -> Dict[str, Any]:
     """
     Call large_result_auto (one-shot server-side selection).
@@ -346,7 +304,6 @@ async def call_large_result_auto(
         "n_cols": n_cols,
         "rows_per_chunk": rows_per_chunk,
         "prefer_streaming": prefer_streaming,
-        "use_mab": use_mab,
     }
     if result_id is not None:
         args["result_id"] = result_id
@@ -375,13 +332,12 @@ async def call_generic_result_auto(
     *,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
 ) -> Dict[str, Any]:
     """
     Call generic_result_auto for a payload registered with register_materialized_raw (text or JSON).
     Returns the large_result_auto shape plus `generic`; fetch_generic_result turns it back into the text or value.
     """
-    args: Dict[str, Any] = {"result_id": result_id, "prefer_streaming": prefer_streaming, "use_mab": use_mab}
+    args: Dict[str, Any] = {"result_id": result_id, "prefer_streaming": prefer_streaming}
     if optimization_target is not None:
         args["optimization_target"] = optimization_target
     result = await session.call_tool("generic_result_auto", arguments=args)
@@ -400,7 +356,6 @@ async def call_describe_and_fetch_result(
     result_id: Optional[str] = None,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
 ) -> Dict[str, Any]:
     """
     Call describe_and_fetch_result (fused describe + selection + payload).
@@ -411,7 +366,6 @@ async def call_describe_and_fetch_result(
         "n_cols": n_cols,
         "rows_per_chunk": rows_per_chunk,
         "prefer_streaming": prefer_streaming,
-        "use_mab": use_mab,
     }
     if result_id is not None:
         args["result_id"] = result_id
@@ -466,7 +420,6 @@ async def call_bird_query_auto(
     optimization_target: Optional[str] = None,
     rows_per_chunk: int = 8192,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
     max_rows: int = 500_000,
 ) -> Dict[str, Any]:
     """Execute SQL on server and return one-shot selected payload (large_result_auto shape)."""
@@ -476,7 +429,6 @@ async def call_bird_query_auto(
         "optimization_target": optimization_target,
         "rows_per_chunk": rows_per_chunk,
         "prefer_streaming": prefer_streaming,
-        "use_mab": use_mab,
         "max_rows": max_rows,
     }
     # Drop None for cleanliness.
@@ -498,7 +450,6 @@ async def call_bird_query_run_inline(
     optimization_target: Optional[str] = None,
     rows_per_chunk: int = 8192,
     prefer_streaming: bool = False,
-    use_mab: bool = False,
     max_rows: int = 500_000,
 ) -> Dict[str, Any]:
     """
@@ -513,7 +464,6 @@ async def call_bird_query_run_inline(
         "optimization_target": optimization_target,
         "rows_per_chunk": rows_per_chunk,
         "prefer_streaming": prefer_streaming,
-        "use_mab": use_mab,
         "max_rows": max_rows,
     }
     args = {k: v for k, v in args.items() if v is not None}
@@ -552,7 +502,7 @@ async def call_record_format_outcome(
     time_to_first_rows_s: Optional[float] = None,
     rtt_s: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Call record_format_outcome to update server-side MAB state; `rtt_s` (see measure_rtt) feeds the server's link estimate."""
+    """Call record_format_outcome to report an observed outcome; it and `rtt_s` (see measure_rtt) feed the server's link estimate."""
     args: Dict[str, Any] = {
         "n_rows": n_rows,
         "n_cols": n_cols,
@@ -647,8 +597,6 @@ async def _selected_records(client: httpx.AsyncClient, data: Dict[str, Any]) -> 
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from client.verify import open_payload
-
     decode = data["decode"]
     if decode["transport"] == "inline":
         return open_payload(data["payload"])
@@ -669,8 +617,6 @@ def assemble_generic(generic: Dict[str, Any], records: list) -> Any:
     serialised with `text_style` when the tool returned text."""
     import json
 
-    from client.verify import open_payload
-
     pointer = generic["pointer"]
     if pointer == "":
         value: Any = records
@@ -686,8 +632,6 @@ async def fetch_generic_result(client: httpx.AsyncClient, data: Dict[str, Any]) 
     import json
 
     import pyarrow as pa
-
-    from client.verify import open_payload
 
     generic, decode = data["generic"], data["decode"]
     if generic["kind"] == "json_records":

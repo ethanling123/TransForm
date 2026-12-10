@@ -16,7 +16,6 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
 import arms  # noqa: E402
-import format_mab  # noqa: E402
 import format_selector  # noqa: E402
 import server_app as S  # noqa: E402
 import shared  # noqa: E402
@@ -33,9 +32,8 @@ def path_of(url: str) -> str:
 
 
 class Registry(unittest.TestCase):
-    def test_selectable_arms_match_the_selector_and_the_bandit(self):
+    def test_selectable_arms_match_the_selector(self):
         selectable = set(arms.REGISTRY.names(selectable_only=True))
-        self.assertEqual(selectable, set(format_mab.FORMATS))
         self.assertEqual(selectable, set(typing.get_args(format_selector.FormatName)))
         self.assertEqual(selectable, {*LEGACY, "json_zstd_blob"})
 

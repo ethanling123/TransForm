@@ -26,7 +26,7 @@ import shared  # noqa: E402
 from client import mcp_client  # noqa: E402
 
 # The codec variables are cleared too: golden_arm_bytes.py sets them for the whole process when another module imports it.
-FLAGS = ("FORMAT_GENERIC_EXTRACT", "FORMAT_INLINE_MAX_BYTES", "FORMAT_TEXT_ARMS", "TRANSFORM_SECURE",
+FLAGS = ("FORMAT_GENERIC_EXTRACT", "FORMAT_INLINE_MAX_BYTES", "FORMAT_TEXT_ARMS",
          "PARQUET_COMPRESSION", "ARROW_IPC_COMPRESSION", "FORMAT_LATENCY_NETWORK_MBPS")
 
 
@@ -200,17 +200,6 @@ class Delivery(unittest.TestCase):
         data, back = self.deliver(response(400), optimization_target="min_bytes")
         self.assertEqual((data["payload_kind"], data["generic"]["kind"]), ("unstructured", "json"))
         self.assertTrue(same(back, response(400)))
-
-    def test_inline_parts_marked_as_untrusted_are_restored(self):
-        os.environ["TRANSFORM_SECURE"] = "1"
-        value = {"status": "all good", "items": items(3)}
-        data, back = self.deliver(value)
-        self.assertTrue(data["payload"]["untrusted"])
-        self.assertTrue(same(back, value))
-        split = G.inspect({"status": "all good", "items": items(400)}, 4096).extraction
-        generic = {"pointer": split.pointer, "envelope": S.security.wrap_records(split.envelope, "a tool result")}
-        self.assertNotEqual(generic["envelope"]["records"]["status"], "all good")
-        self.assertTrue(same(mcp_client.assemble_generic(generic, items(400)), {"status": "all good", "items": items(400)}))
 
     def test_the_tool_delivers_a_registered_payload_by_its_content_type(self):
         body = json.dumps(response(400), indent=4).encode()

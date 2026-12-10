@@ -34,15 +34,12 @@ MCP endpoint: `http://localhost:8000/mcp/mcp`. The client and sweep scripts are 
 | `FORMAT_COST_AWARE` | off | `1` enables the experimental cost-aware unstructured selector (`min_latency` only, needs `FORMAT_LATENCY_NETWORK_MBPS` > 0): sizes are sampled estimates, nothing is compressed to choose, and compute time is scored with transfer time (see `cost_model.py`) |
 | `FORMAT_INLINE_MAX_BYTES` | `0` (off) | experimental: a blob arm whose bytes are at most this many is returned inside the tool result's `_meta` (key `transform/inline`, base64 with a sha256) instead of behind a URL. Measured gain up to about 460 KB on WAN and cellular and none on a LAN (REPORT.md section 17); 65536 is a reasonable value. Hosts that forward `_meta` to the model would put the base64 in context |
 | `FORMAT_LEARN_LINK` | off | `1`: with no `FORMAT_LATENCY_NETWORK_MBPS`, use the median throughput of the last ten client-reported downloads of 200 KB or more (`record_format_outcome` with `bytes` and `latency_s`), and with no `FORMAT_LATENCY_RTT_MS` the median reported round trip (`rtt_s`, which `client.mcp_client.measure_rtt` takes from `GET /ping`); one estimate for the whole server |
-| `TRANSFORM_SECURE` | off | `1`: secure data plane. Each key in `MCP_API_KEYS` (`alice:key1,bob:key2`) is a principal and only sees its own result handles; fetch links carry `exp` and `sig` (HMAC, bound to path and principal); descriptors carry a signed `grant` (Ed25519) with the requested result id and a payload digest, which `client/verify.py` checks. See `SECURITY_DESIGN.md` |
-| `TRANSFORM_URL_TTL_S` | 300 | Lifetime of a signed fetch link and its grant |
 | `TRANSFORM_PUBLIC_ORIGIN` | `http://localhost:8000` | Origin written into every URL the server mints; set it to the address clients reach this server at |
-| `TRANSFORM_URL_SECRET`, `TRANSFORM_SIGNING_KEY` | random per process | HMAC secret for links and base64 Ed25519 private key for grants; set both for multi-worker or two-machine runs |
 | `FORMAT_LATENCY_RTT_MS` | `0` | with a link speed set, inline only while the extra base64 transfer time is less than this round trip |
 | `FORMAT_TEXT_ARMS` | on | zstd-compressed JSON (`json_zstd_blob`) is a selector candidate for tables in `large_result_auto` and `bird_query_run_inline`, scored with Parquet and Arrow for `min_bytes` and `min_latency`; `0` removes it. Clients decode it with `decode.content_codec` and `decode.uncompressed_bytes` |
 | `FORMAT_HINTS_SAMPLE_ROWS` | `0` (off) | a table with more rows than this is sized for the selector from a sample of this many rows (`size_predictor.py`) instead of encoding every arm in full; only the arm that is fetched is then encoded. `2000` is the measured setting |
 | `FORMAT_TEXT_ARMS_MAX_JSON_BYTES` | `1000000` | tables whose JSON is larger than this (or at most `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES`, which go inline) are not encoded as compressed JSON |
-| `FORMAT_DELIVERY_COST` | off | `1`: one cost model (`delivery_cost.py`) picks the arm and how it is delivered for a table: JSON inline, a blob in `_meta`, a blob behind a link, or a stream, each priced in round trips, transfer, encode and decode. It replaces the inline cutoff above 4,096 bytes and the `FORMAT_INLINE_MAX_BYTES` rule. Text and other bytes are priced the same way: the text itself in the tool result, or the payload raw, gzip, zstd or brotli in `_meta` or behind a link; with `FORMAT_COST_AWARE=1` the codec sizes come from a sample and compression time is counted. The time targets need a link speed and a round-trip time (configured, or learned with `FORMAT_LEARN_LINK=1`); without them the old rules apply. Not used with `use_mab` |
+| `FORMAT_DELIVERY_COST` | off | `1`: one cost model (`delivery_cost.py`) picks the arm and how it is delivered for a table: JSON inline, a blob in `_meta`, a blob behind a link, or a stream, each priced in round trips, transfer, encode and decode. It replaces the inline cutoff above 4,096 bytes and the `FORMAT_INLINE_MAX_BYTES` rule. Text and other bytes are priced the same way: the text itself in the tool result, or the payload raw, gzip, zstd or brotli in `_meta` or behind a link; with `FORMAT_COST_AWARE=1` the codec sizes come from a sample and compression time is counted. The time targets need a link speed and a round-trip time (configured, or learned with `FORMAT_LEARN_LINK=1`); without them the old rules apply |
 | `FORMAT_DELIVERY_INLINE_MAX_BYTES` | `1000000` | with `FORMAT_DELIVERY_COST=1`: nothing larger than this is put in a tool result |
 | `FORMAT_DELIVERY_DESCRIPTOR_BYTES` | `500` | with `FORMAT_DELIVERY_COST=1`: the bytes the reply spends describing a delivery, as the cost model prices them |
 | `FORMAT_TRANSPORT_CODEC` | off | compress JSON responses of 500 bytes or more with `Content-Encoding` when the client accepts it (`transport_codec.py`): `zstd`, `br` or `gzip`, or `auto` to choose zstd, brotli, gzip or none for each response of 150 bytes or more by compression time, decompression time and transfer at the link speed (zstd when no link speed is known) |
@@ -139,7 +136,7 @@ section 21). Python server only.
 ## Arm registry
 
 Every way of delivering a result is an arm, defined once in [arms.py](arms.py) (`ArmSpec`: modality, container, codec,
-level, transport, `selectable`). The selector and the bandit only see selectable arms; the rest are fetched on request.
+level, transport, `selectable`). The selector only sees selectable arms; the rest are fetched on request.
 
 - `list_arms` returns the registry. `fetch_arm(arm, result_id)` returns a descriptor for any blob arm.
 - Registered but never chosen by the selector: `parquet_{none,gzip,lz4,zstd1,zstd3,zstd9}_blob`,
@@ -155,7 +152,7 @@ level, transport, `selectable`). The selector and the bandit only see selectable
 
 - A query that returns zero rows is rejected ("Empty result"); there is nothing to transport.
 - Gold queries slower than the timeout fail (BIRD dev 518 and 701 take 32 s and 168 s in plain SQLite).
-- The security gaps listed in `../REPORT.md` (shared bearer key, no result expiry, wide-open CORS) are unchanged.
+- One shared bearer key (`MCP_API_KEY`) when set, no result expiry and wide-open CORS.
 
 ## Model-aware arms (experimental, Python only)
 

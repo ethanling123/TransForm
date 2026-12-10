@@ -400,7 +400,6 @@ async def inline_transport(
         optimization_target=target.value,
         rows_per_chunk=rows_per_chunk,
         prefer_streaming=False,
-        use_mab=False,
     )
     call_s = time.perf_counter() - t_call
 
@@ -455,7 +454,6 @@ async def server_auto_transport(
         result_id=result_id,
         optimization_target=target.value,
         prefer_streaming=False,
-        use_mab=False,
     )
     call_s = time.perf_counter() - t_call
 

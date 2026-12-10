@@ -246,7 +246,7 @@ async def main():
     rows_out = []
     wanted = tables()
 
-    async with connect(f"{BASE}/mcp/mcp", strict_origins=False) as (session, client):
+    async with connect(f"{BASE}/mcp/mcp") as (session, client):
         client.timeout = httpx.Timeout(600.0)
         pings = []
         for _ in range(10):

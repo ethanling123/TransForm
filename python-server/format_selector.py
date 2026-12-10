@@ -62,7 +62,7 @@ class SelectionContext:
     prefer_streaming: bool = False  # Hint: client wants early rows / early termination
 
 
-# Tunable thresholds (can be replaced by lookup table or MAB later)
+# Tunable thresholds (can be replaced by lookup table later)
 CELLS_SMALL = 50_000  # Below this, JSON is often acceptable
 CELLS_MEDIUM = 300_000
 CELLS_LARGE = 2_000_000

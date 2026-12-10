@@ -56,6 +56,7 @@ def bird_queries(dev: str, sql_field: str, limit, excluded: set) -> list:
     for q in queries:
         arguments = {"db_id": q["db_id"], "sql": q["SQL"], "max_rows": 500_000}
         q["json_call"] = ("bird_query_json", arguments)
+        q["once_call"] = ("bird_query_json_once", arguments)
         q["auto_call"] = ("bird_query_run_inline", {**arguments, "optimization_target": "min_latency"})
     return queries
 
@@ -86,6 +87,7 @@ async def register(http, base_url: str, query: dict) -> None:
         return
     arguments = {**query["shape"], "result_id": (await mcp_client.register_materialized(http, query["parquet"], base_url=base_url))["result_id"]}
     query["json_call"] = ("large_json", arguments)
+    query["once_call"] = ("large_json_once", arguments)
     query["auto_call"] = ("large_result_auto", {**arguments, "optimization_target": "min_latency"})
 
 
@@ -98,14 +100,22 @@ async def as_json(session, http, query) -> tuple:
     return len(records), "json inline", 0.0
 
 
-async def through_selector(session, http, query) -> tuple:
-    result = await session.call_tool(query["auto_call"][0], arguments=query["auto_call"][1])
+async def as_json_once(session, http, query) -> tuple:
+    result = await session.call_tool(query["once_call"][0], arguments=query["once_call"][1])
     if result.isError:
         raise RuntimeError(result.content[0].text[:80])
+    return len(json.loads(result.content[0].text)), "json text", 0.0
+
+
+async def selector_result(session, http, call: tuple) -> tuple:
+    """(the result as a list of records or an Arrow table, how it was sent)."""
+    result = await session.call_tool(call[0], arguments=call[1])
+    if result.isError:
+        raise RuntimeError(result.content[0].text[:300])
     data = mcp_client._with_inline_bytes(result, result.structuredContent)
     decode, chosen = data["decode"], f"{data['chosen_format']} {data['decode']['transport']}"
     if decode["transport"] == "inline":
-        return len(data["payload"]["records"]), chosen, 0.0
+        return data["payload"]["records"], chosen
 
     def read(body: bytes) -> pa.Table:
         return pq.read_table(io.BytesIO(body)) if decode["encoding"] == "parquet" else pa.ipc.open_file(io.BytesIO(body)).read_all()
@@ -115,16 +125,23 @@ async def through_selector(session, http, query) -> tuple:
     else:
         body = await mcp_client._selected_bytes(http, data)
         if decode["encoding"] == "json_records":
-            return len(mcp_client.decode_json_zstd(body, decode["uncompressed_bytes"])), chosen, 0.0
+            return mcp_client.decode_json_zstd(body, decode["uncompressed_bytes"]), chosen
         table = read(body)
+    return table, chosen
+
+
+async def through_selector(session, http, query) -> tuple:
+    result, chosen = await selector_result(session, http, query["auto_call"])
+    if isinstance(result, list):
+        return len(result), chosen, 0.0
     started = time.perf_counter()
-    table.to_pylist()
-    return table.num_rows, chosen, time.perf_counter() - started
+    result.to_pylist()
+    return result.num_rows, chosen, time.perf_counter() - started
 
 
 async def run(queries: list, base_url: str, label: str, mode: str, encoding: str) -> tuple:
     rows, skipped = [], 0
-    call = as_json if mode == "json" else through_selector
+    call = {"json": as_json, "jsononce": as_json_once, "selector": through_selector}[mode]
     async with connect(base_url, encoding) as (session, http, transport):
         fetched = []
 
@@ -164,7 +181,7 @@ def main() -> None:
     ap.add_argument("--tpcds", default="", help="catalog_sales as Parquet: send slices of it in place of the queries of --dev")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--url", default="http://localhost:8000")
-    ap.add_argument("--mode", default="json", choices=("json", "selector"))
+    ap.add_argument("--mode", default="json", choices=("json", "jsononce", "selector"))
     ap.add_argument("--http-encoding", default="", choices=("", *http_compression.CODECS, http_compression.AUTO))
     ap.add_argument("--out", required=True)
     ap.add_argument("--label", default="tables")
