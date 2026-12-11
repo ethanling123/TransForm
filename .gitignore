@@ -80,6 +80,12 @@ novas-workshop/*.out
 novas-workshop/*.pdf
 novas-workshop/*.synctex.gz
 
+# --- Report and paper draft, kept local ---
+REPORT.md
+benchmarks/analysis/report.py
+novas-workshop/full_draft.tex
+novas-workshop/ref_full_draft.bib
+
 # --- Generated runtime state ---
 results/format_mab_state.json
 results/format_selection_history.jsonl
@@ -89,7 +95,6 @@ results/format_hints.sqlite*
 !python-server/*.py
 !python-server/*.md
 !python-server/tests/
-!REPORT.md
 !benchmarks/scripts/
 !benchmarks/netem_docker/Dockerfile
 !benchmarks/netem_docker/protocols/Dockerfile
