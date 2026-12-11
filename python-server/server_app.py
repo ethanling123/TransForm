@@ -1958,11 +1958,13 @@ def _cost_aware_table_arm(result_id: Optional[str], chosen: str, default_bytes: 
     cfg = RESULT_REGISTRY.get(result_id)
     if cfg is None or cfg.payload_kind != "tabular" or cfg.materialized_path is None and cfg.cached_arrow_table is None:
         return None
-    if default_bytes * 8.0 / (mbps * 1e6) <= cost_model.TABLE_SKIP_TRANSFER_S:
+    transfer_s = default_bytes * 8.0 / (mbps * 1e6)
+    if transfer_s <= cost_model.TABLE_SKIP_TRANSFER_S:
         return None
     table = _resolve_arrow_table(cfg)
     container = "parquet" if chosen == "parquet_blob" else "arrow_ipc"
-    best, _ = cost_model.choose_table_arm(table, table.num_rows, _table_arm_candidates(cfg, container), mbps)
+    best, _ = cost_model.choose_table_arm(table, table.num_rows, _table_arm_candidates(cfg, container), mbps,
+                                          budget_s=cost_model.TABLE_TRIAL_SHARE * transfer_s)
     return None if best == chosen else best
 
 

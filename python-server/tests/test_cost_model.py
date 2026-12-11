@@ -199,6 +199,20 @@ class TableArmChoice(unittest.TestCase):
         self.assertEqual(best, "default")
         self.assertGreater(report["slow"]["encode_s"], 40)
 
+    def test_no_budget_left_keeps_the_default_without_trying_the_others(self):
+        best, report = cost_model.choose_table_arm(
+            self.sample(), 1000, self.candidates({"default": 1_000_000, "small": 400_000}), mbps=10, budget_s=0.0)
+        self.assertEqual(best, "default")
+        self.assertEqual(list(report), ["default"])
+
+    def test_a_slow_candidate_is_passed_over_and_the_ones_after_it_are_tried(self):
+        # the slow one sleeps 0.05 s per encode: its probe predicts 0.75 s, over the 0.5 s allowed
+        best, report = cost_model.choose_table_arm(
+            self.sample(), 1000, self.candidates({"default": 1_000_000, "slow": 300_000, "small": 400_000}, delay={"slow": 0.05}),
+            mbps=10, budget_s=0.5)
+        self.assertEqual(best, "small")
+        self.assertNotIn("slow", report)
+
 
 class TableCodecInServer(unittest.TestCase):
     @classmethod

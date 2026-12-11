@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
@@ -59,27 +59,35 @@ def _blocks(table: pa.Table, k: int) -> List[pa.Table]:
     return [table.slice(int(i * stride), size) for i in range(BLOCKS)]
 
 
-def fit(table: pa.Table, encoders: Dict[str, Callable[[pa.Table], bytes]], k: int,
-        decoders: Optional[Dict[str, Callable[[bytes], Any]]] = None) -> Dict[str, ArmFit]:
-    """An ArmFit per arm from a *k*-row sample of *table*."""
+def sample_pair(table: pa.Table, k: int) -> Tuple[pa.Table, pa.Table]:
+    """Half of a *k*-row sample of *table* and all of it."""
     # Both keep the table's row order, so an encoder that looks for sorted columns sees what it would see in the whole table.
     # One chunk each: a table of many small chunks is written as many record batches, whose headers are not row data.
     blocks = _blocks(table, k)
-    half, full = pa.concat_tables(blocks[::2]).combine_chunks(), pa.concat_tables(blocks).combine_chunks()
-    out = {}
-    for arm, encode in encoders.items():
-        b_half = len(encode(half))
+    return pa.concat_tables(blocks[::2]).combine_chunks(), pa.concat_tables(blocks).combine_chunks()
+
+
+def fit_arm(half: pa.Table, full: pa.Table, encode: Callable[[pa.Table], bytes],
+            decode: Optional[Callable[[bytes], Any]] = None) -> ArmFit:
+    """The ArmFit of one arm from the two tables of sample_pair."""
+    b_half = len(encode(half))
+    t = time.perf_counter()
+    data = encode(full)
+    encode_s = time.perf_counter() - t
+    decode_s = 0.0
+    if decode:
         t = time.perf_counter()
-        data = encode(full)
-        encode_s = time.perf_counter() - t
-        decode_s = 0.0
-        if decoders and arm in decoders:
-            t = time.perf_counter()
-            decoders[arm](data)
-            decode_s = time.perf_counter() - t
-        more = full.num_rows - half.num_rows
-        out[arm] = ArmFit(len(data), max(0.0, (len(data) - b_half) / more) if more else 0.0, full.num_rows, encode_s, decode_s)
-    return out
+        decode(data)
+        decode_s = time.perf_counter() - t
+    more = full.num_rows - half.num_rows
+    return ArmFit(len(data), max(0.0, (len(data) - b_half) / more) if more else 0.0, full.num_rows, encode_s, decode_s)
+
+
+def fit(table: pa.Table, encoders: Dict[str, Callable[[pa.Table], bytes]], k: int,
+        decoders: Optional[Dict[str, Callable[[bytes], Any]]] = None) -> Dict[str, ArmFit]:
+    """An ArmFit per arm from a *k*-row sample of *table*."""
+    half, full = sample_pair(table, k)
+    return {arm: fit_arm(half, full, encode, (decoders or {}).get(arm)) for arm, encode in encoders.items()}
 
 
 def predict(table: pa.Table, encoders: Dict[str, Callable[[pa.Table], bytes]], k: int,

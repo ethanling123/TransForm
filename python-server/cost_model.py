@@ -22,7 +22,7 @@ import os
 import random
 import time
 from functools import lru_cache
-from typing import Callable, Dict, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import pyarrow as pa
 
@@ -120,21 +120,44 @@ def estimate_hints(read_sample: Callable[[], bytes], raw_bytes: int, mbps: float
 TABLE_SAMPLE_ROWS = 20_000
 TABLE_SKIP_TRANSFER_S = 0.02  # a default that crosses the link in under this cannot repay the cost of trying the others
 TABLE_MIN_GAIN = 0.05  # switch away from the default only for at least this fraction of its estimated cost
+TABLE_TRIAL_SHARE = 0.25  # the trial may take this share of the default's transfer time, which is the most it can save
+TABLE_PROBE_DIVISOR = 10  # a candidate is first encoded on this fraction of the sample, to see whether it fits the budget
 
 
-def choose_table_arm(table, total_rows: int, candidates, mbps: float):
+def choose_table_arm(table, total_rows: int, candidates, mbps: float, budget_s: Optional[float] = None):
     """Pick the cheapest (encode + transfer + decode) table arm from a row sample of *table*.
 
     `candidates` is a list of (arm, encode(table) -> bytes, decode(bytes) -> object, already_encoded); the first is the
-    server's default. The sample, the sizes and the times come from size_predictor.fit (at most TABLE_SAMPLE_ROWS rows
+    server's default. The sample, the sizes and the times come from size_predictor (at most TABLE_SAMPLE_ROWS rows
     spread over the table), scaled to `total_rows`. An arm whose bytes are already cached pays no encode time. Decode time
     on the server stands in for the client's.
-    Returns (arm, report) where report maps arm -> dict(cost_s, bytes, encode_s, decode_s).
+    With `budget_s` the candidates after the default are tried only while that much time is left. Each is first encoded
+    on a small part of the sample; they are then tried from the fastest, and one predicted not to fit in the time left
+    is passed over, so a slow codec does not use up the time of the others.
+    Returns (arm, report) where report maps arm -> dict(cost_s, bytes, encode_s, decode_s), for the arms that were tried.
     """
-    fits = size_predictor.fit(table, {arm: encode for arm, encode, _, _ in candidates}, TABLE_SAMPLE_ROWS,
-                              {arm: decode for arm, _, decode, _ in candidates})
+    half, full = size_predictor.sample_pair(table, TABLE_SAMPLE_ROWS)
+    started = time.perf_counter()
+    fits = {candidates[0][0]: size_predictor.fit_arm(half, full, candidates[0][1], candidates[0][2])}
+    others = list(candidates[1:])
+    if budget_s is not None:
+        probe = full.slice(0, max(1, full.num_rows // TABLE_PROBE_DIVISOR))
+        predicted = {}
+        for arm, encode, _, _ in others:
+            if time.perf_counter() - started >= budget_s:
+                break
+            t = time.perf_counter()
+            encode(probe)
+            predicted[arm] = (time.perf_counter() - t) * TABLE_PROBE_DIVISOR * 1.5  # half the sample and then all of it
+        others = sorted((c for c in others if c[0] in predicted), key=lambda c: predicted[c[0]])
+    for arm, encode, decode, _ in others:
+        if budget_s is not None and time.perf_counter() - started + predicted[arm] > budget_s:
+            continue
+        fits[arm] = size_predictor.fit_arm(half, full, encode, decode)
     report: Dict[str, Dict[str, float]] = {}
     for arm, _, _, cached in candidates:
+        if arm not in fits:
+            continue
         f = fits[arm]
         size, encode_s, decode_s = f.bytes_at(total_rows), f.encode_s_at(total_rows), f.decode_s_at(total_rows)
         cost = (0.0 if cached else encode_s) + size * 8.0 / (mbps * 1e6) + decode_s
