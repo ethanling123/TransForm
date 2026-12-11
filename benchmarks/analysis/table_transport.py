@@ -153,6 +153,8 @@ def main() -> None:
         out[f"{prefix}chosen.md"] = chosen_md(folder, prefix)
     out["repeats.md"] = repeats_md(folder)
     out["once_repeats.md"] = repeats_md(folder, settings=(("jsononce", "JSON, records once"), *ONCE))
+    for prefix in ("tpcds_", "lineitem_", "acs_", "ontime_"):
+        out[f"{prefix}once_repeats.md"] = repeats_md(folder, prefix, settings=(("jsononce", "JSON, records once"), *ONCE))
     for prefix in ("", "spider_", "tpcds_", "live_", "lineitem_", "acs_", "ontime_"):
         out[f"{prefix}once.md"] = once_md(folder, prefix)
         out[f"{prefix}once_chosen.md"] = chosen_md(folder, prefix, ONCE_KEYS)
