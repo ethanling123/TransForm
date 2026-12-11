@@ -21,15 +21,20 @@ BY_SIZE = (("all", 0), ("reply over 4 KB", 4096), ("reply over 64 KB", 65536), (
 REPEATS = ("", "_r2", "_r3")
 
 
-def _runs(folder: Path, link: str, prefix: str = "", suffix: str = "") -> dict:
-    """setting -> {(question_id, rep): row}, for the calls every setting answered."""
+ONCE = (("json", "records twice (the MCP library)"), ("jsononce_http_zstd", "once + HTTP zstd"), ("jsononce_http_br", "once + HTTP brotli"),
+        ("selector", "selector"), ("model_cost", "delivery cost model + sampled sizes"))
+ONCE_KEYS = ("jsononce", *(key for key, _ in ONCE))
+
+
+def _runs(folder: Path, link: str, prefix: str = "", suffix: str = "", keys: tuple = ("json", *(key for key, _ in SETTINGS))) -> dict:
+    """setting -> {(question_id, rep): row}, for the calls every setting answered. The first key is the baseline."""
     runs = {}
-    for key in ("json", *(key for key, _ in SETTINGS)):
+    for key in keys:
         path = folder / f"{prefix}{link}_{key}{suffix}.csv"
         if path.exists():
             with open(path, newline="") as fh:
                 runs[key] = {(row["question_id"], row.get("rep", "")): row for row in csv.DictReader(fh)}
-    if "json" not in runs:
+    if keys[0] not in runs:
         return {}
     common = set.intersection(*(set(rows) for rows in runs.values()))
     return {key: {q: row for q, row in rows.items() if q in common} for key, rows in runs.items()}
@@ -79,11 +84,11 @@ def _share(total: int, was) -> str:
     return f"{total:,}" if was is None else f"{100 * total / was:.1f}%"
 
 
-def chosen_md(folder: Path, prefix: str = "") -> str:
+def chosen_md(folder: Path, prefix: str = "", keys: tuple = ("json", *(key for key, _ in SETTINGS))) -> str:
     """How the delivery cost model sent the results, and which encoding the transport chose for the JSON replies."""
     lines = ["| link | setting | how the results were sent |", "|---|---|---|"]
     for link, title in LINKS:
-        runs = _runs(folder, link, prefix)
+        runs = _runs(folder, link, prefix, keys=keys)
         for key, column, name in (("selector", "chosen", "selector"), ("model_cost", "chosen", "delivery cost model + sampled sizes"),
                                   ("json_http_auto", "http", "JSON + encoding by cost")):
             if key not in runs:
@@ -93,51 +98,43 @@ def chosen_md(folder: Path, prefix: str = "") -> str:
     return "\n".join(lines) if len(lines) > 2 else "not run"
 
 
-def repeats_md(folder: Path, prefix: str = "") -> str:
-    """Each setting run three times: the three totals over all queries, and the median against the median of JSON in the reply."""
-    lines = ["| link | setting | three runs (s) | median (s) | against JSON in the reply | lowest and highest run against it |", "|---|---|---|---|---|---|"]
+def repeats_md(folder: Path, prefix: str = "", settings: tuple = (("json", "JSON in the reply"), *SETTINGS)) -> str:
+    """Each setting run three times: the three totals over all queries, and the median against the median of the first setting."""
+    base, base_title = settings[0]
+    lines = [f"| link | setting | three runs (s) | median (s) | against {base_title} | lowest and highest run against it |", "|---|---|---|---|---|---|"]
     for link, title in LINKS:
-        runs = [_runs(folder, link, prefix, suffix) for suffix in REPEATS]
+        runs = [_runs(folder, link, prefix, suffix, tuple(key for key, _ in settings)) for suffix in REPEATS]
         if not all(runs):
             continue
-        common = set.intersection(*(set(run["json"]) for run in runs))
+        common = set.intersection(*(set(run[base]) for run in runs))
         totals = {key: [sum(_seconds(run[key][q]) for q in common) for run in runs] for key in runs[0] if all(key in run for run in runs)}
-        was = sorted(totals["json"])[1]
-        for key, setting in (("json", "JSON in the reply"), *SETTINGS):
+        was = sorted(totals[base])[1]
+        for key, setting in settings:
             if key not in totals:
                 continue
             low, median, high = sorted(totals[key])
-            change = "" if key == "json" else f"{100 * (median / was - 1):+.1f}%"
+            change = "" if key == base else f"{100 * (median / was - 1):+.1f}%"
             lines.append(f"| {title} | {setting} | " + ", ".join(f"{s:.1f}" for s in totals[key]) + f" | {median:.1f} | {change} | "
                          f"{100 * (low / was - 1):+.1f}% to {100 * (high / was - 1):+.1f}% |")
     return "\n".join(lines) if len(lines) > 2 else "not run"
-
-
-ONCE = (("json", "records twice (the MCP library)"), ("jsononce_http_zstd", "once + HTTP zstd"), ("jsononce_http_br", "once + HTTP brotli"),
-        ("selector", "selector"), ("model_cost", "delivery cost model + sampled sizes"))
 
 
 def once_md(folder: Path, prefix: str = "") -> str:
     """Seconds and bytes against a JSON reply that carries the records once, as compact text."""
     lines = ["| link | queries | | JSON, records once | " + " | ".join(title for _, title in ONCE) + " |", "|---|---|---|---|" + "---|" * len(ONCE)]
     for link, title in LINKS:
-        runs = {}
-        for key in ("jsononce", *(key for key, _ in ONCE)):
-            path = folder / f"{prefix}{link}_{key}.csv"
-            if path.exists():
-                with open(path, newline="") as fh:
-                    runs[key] = {(row["question_id"], row.get("rep", "")): row for row in csv.DictReader(fh)}
-        if "jsononce" not in runs:
+        runs = _runs(folder, link, prefix, keys=ONCE_KEYS)
+        if not runs:
             continue
-        common = set.intersection(*(set(rows) for rows in runs.values()))
-        for label, floor in (("all", 0), ("reply over 1 MB", 1_000_000)):
-            keep = [q for q in common if int(runs["jsononce"][q]["reply_bytes"]) > floor]
-            if not keep or (floor and len(keep) == len(common)):
-                continue
+        base = runs["jsononce"]
+        shaped = all(q[1] for q in base)  # a slice sent several times carries its repetition
+        groups = _by_shape(base) if shaped else [(f"{label} ({len(keep):,})", keep) for label, floor in BY_SIZE
+                                                 if (keep := [q for q in base if int(base[q]["reply_bytes"]) > floor])]
+        for label, keep in groups:
             for what, value, cell in (("seconds", _seconds, _time), ("bytes", _wire, _share)):
-                was = sum(value(runs["jsononce"][q]) for q in keep)
+                was = sum(value(base[q]) for q in keep)
                 cells = [cell(sum(value(runs[key][q]) for q in keep), was) if key in runs else "not run" for key, _ in ONCE]
-                lines.append(f"| {title} | {label} ({len(keep):,}) | {what} | {cell(was, None)} | " + " | ".join(cells) + " |")
+                lines.append(f"| {title} | {label} | {what} | {cell(was, None)} | " + " | ".join(cells) + " |")
     return "\n".join(lines) if len(lines) > 2 else "not run"
 
 
@@ -155,8 +152,10 @@ def main() -> None:
         out[f"{prefix}bytes.md"] = _table(folder, _wire, _share, prefix, groups, what)
         out[f"{prefix}chosen.md"] = chosen_md(folder, prefix)
     out["repeats.md"] = repeats_md(folder)
-    for prefix in ("", "tpcds_", "live_"):
+    out["once_repeats.md"] = repeats_md(folder, settings=(("jsononce", "JSON, records once"), *ONCE))
+    for prefix in ("", "spider_", "tpcds_", "live_", "lineitem_", "acs_", "ontime_"):
         out[f"{prefix}once.md"] = once_md(folder, prefix)
+        out[f"{prefix}once_chosen.md"] = chosen_md(folder, prefix, ONCE_KEYS)
     for file, markdown in out.items():
         (folder / file).write_text(markdown + "\n")
         print(f"{file}\n{markdown}\n")

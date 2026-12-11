@@ -1,15 +1,18 @@
 #!/bin/bash
 # Table results on kernel-shaped links: each sent as JSON, as JSON with Content-Encoding, or through the selector.
 # Needs Docker running and the data of the set under data/.
-#   json            JSON records in the reply (the baseline)
+#   json            JSON records in the reply as the MCP library sends them, as text and as structured content
+#   jsononce        the records once, as compact JSON text (also jsononce_http_zstd, jsononce_http_br)
 #   json_http_zstd, json_http_br   the same reply with that Content-Encoding (FORMAT_TRANSPORT_CODEC)
 #   json_http_auto  the encoding chosen per reply by cost (python-server/transport_codec.py)
 #   selector        min_latency, the selector's rules with the link speed configured
 #   model_cost      the same with FORMAT_DELIVERY_COST=1, FORMAT_COST_AWARE=1 and the round-trip time configured
 #   <selector setting>_http_auto   that setting with its replies encoded as well
-# DATASET picks the results: bird (default; every query of BIRD dev run on the server), spider (Spider dev), or tpcds
-# (slices of catalog_sales, each three times). Writes results/tables/<set><link>_<setting>$SUFFIX.csv, <set> being
-# empty, spider_ or tpcds_.
+# DATASET picks the results: bird (default; every query of BIRD dev run on the server), spider (Spider dev), tpcds
+# (slices of catalog_sales, each three times), lineitem, acs or ontime (slices of the tables that
+# benchmarks/datasets/hostage.py writes, each three times), or live (the queries a model wrote,
+# results/live/calls.json). Writes results/tables/<set><link>_<setting>$SUFFIX.csv, <set> being empty or the set's
+# name and an underscore.
 #   benchmarks/scripts/run_tables_netem.sh [profile ...]        default: lan wan cellular
 #   CONFIGS="json model_cost" LIMIT=200 benchmarks/scripts/run_tables_netem.sh wan
 #   DATASET=tpcds benchmarks/scripts/run_tables_netem.sh;  SUFFIX=_r2 benchmarks/scripts/run_tables_netem.sh
@@ -28,6 +31,12 @@ case ${DATASET:=bird} in
     fill "[ -d /bird/spider ] || { mkdir /bird/spider && cp /src/spider_data/dev.json /bird/spider/ && cp -r /src/spider_data/database /bird/spider/dev_databases; }" ;;
   tpcds) PREFIX=tpcds_ DATA_ARGS="--tpcds /bird/tpcds_catalog_sales_sf1.parquet" BIRD_ROOT=/bird
     fill "[ -f /bird/tpcds_catalog_sales_sf1.parquet ] || cp /src/tpcds_catalog_sales_sf1.parquet /bird/" ;;
+  lineitem|acs|ontime) PREFIX=${DATASET}_ BIRD_ROOT=/bird  # the tables of "Don't Hold My Data Hostage" (benchmarks/datasets/hostage.py)
+    DATA_ARGS="--tpcds /bird/hostage/$DATASET.parquet --shapes 10000x0,100000x16,300000x16"
+    fill "[ -f /bird/hostage/acs.parquet ] || { mkdir -p /bird/hostage && cp /src/hostage/lineitem_sf1.parquet /bird/hostage/lineitem.parquet && cp /src/hostage/acs.parquet /src/hostage/ontime.parquet /bird/hostage/; }" ;;
+  live) PREFIX=live_ DATA_ARGS="--dev /bird/live_calls.json --exclude none" BIRD_ROOT=/bird  # the calls of benchmarks/sweeps/live_agent.py
+    fill "[ -d /bird/dev_databases ] || { cp /src/dev_20240627/dev.json /bird/ && cp -r /src/dev_20240627/dev_databases /bird/; }"
+    docker run --rm --entrypoint sh -v transform_bird_data:/bird -v "$PWD/results/live:/src:ro" transform-netem -c "cp /src/calls.json /bird/live_calls.json" || exit 1 ;;
   *) echo "unknown DATASET $DATASET" >&2; exit 1 ;;
 esac
 export BIRD_ROOT

@@ -251,6 +251,29 @@ def by_cost_md(folder: Path) -> str:
     return "\n".join(lines) if len(lines) > 2 else "not run"
 
 
+def corpus_md(folder: Path, name: str = "corpus") -> str:
+    """The JSON corpus (benchmarks.gateway.recordings corpus) per source and link: bytes and seconds against forwarding unchanged."""
+    lines = ["| link | source | results | forwarded unchanged | " + " | ".join(title for _, title in BY_COST) + " |", "|---|---|---|---|" + "---|" * len(BY_COST)]
+    for link, title in LINKS:
+        path = folder / f"{name}_{link}_passthrough.csv"
+        if not path.exists():
+            continue
+        base = _rows(path)
+        runs = {key: rows for key, _ in BY_COST
+                if (folder / f"{name}_{link}_{key}.csv").exists() and len(rows := _rows(folder / f"{name}_{link}_{key}.csv")) == len(base)}
+        for source in (*sorted({r["server"] for r in base}), "all"):
+            keep = [source in ("all", r["server"]) for r in base]
+
+            def total(rows, value):
+                return sum(value(r) for r, k in zip(rows, keep) if k)
+
+            raw, was = total(base, _wire), total(base, lambda r: float(r["seconds"]))
+            cells = [f"{100 * total(runs[key], _wire) / raw:.1f}%, {total(runs[key], lambda r: float(r['seconds'])):.1f} s "
+                     f"({100 * (total(runs[key], lambda r: float(r['seconds'])) / was - 1):+.0f}%)" if key in runs else "not run" for key, _ in BY_COST]
+            lines.append(f"| {title} | {source} | {sum(keep):,} | {raw:,} bytes, {was:.1f} s | " + " | ".join(cells) + " |")
+    return "\n".join(lines) if len(lines) > 2 else "not run"
+
+
 def encodings_md(folder: Path) -> str:
     """Which Content-Encoding the server chose for the replies, per recording and link."""
     lines = ["| recording | link | replies | encoding chosen |", "|---|---|---|---|"]
@@ -329,6 +352,7 @@ def main() -> None:
     out["sweep.md"] = sweep_md(folder)
     out["by_cost.md"] = by_cost_md(folder)
     out["encodings.md"] = encodings_md(folder)
+    out["corpus.md"] = corpus_md(folder)
     for file, markdown in out.items():
         (folder / file).write_text(markdown + "\n")
         print(markdown + "\n")

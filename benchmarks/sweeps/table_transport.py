@@ -61,10 +61,14 @@ def bird_queries(dev: str, sql_field: str, limit, excluded: set) -> list:
     return queries
 
 
-def tpcds_queries(parquet: str, reps: int, limit=None) -> list:
-    """The first N rows and K columns of catalog_sales, each shape `reps` times after one untimed run (rep 0)."""
-    base, queries = pq.read_table(parquet), []
-    for n_rows, n_cols in TPCDS_SHAPES[:limit]:
+def tpcds_queries(parquet: str, reps: int, limit=None, shapes=TPCDS_SHAPES) -> list:
+    """The first N rows and K columns of a table (0: all columns), each shape `reps` times after one untimed run (rep 0)."""
+    file, groups = pq.ParquetFile(parquet), []
+    while sum(g.num_rows for g in groups) < max(n for n, _ in shapes) and len(groups) < file.num_row_groups:
+        groups.append(file.read_row_group(len(groups)))
+    base, queries = pa.concat_tables(groups), []
+    for n_rows, n_cols in shapes[:limit]:
+        n_cols = n_cols or base.num_columns
         buffer = io.BytesIO()
         pq.write_table(base.slice(0, n_rows).select(base.column_names[:n_cols]), buffer)
         queries += [{"question_id": f"{n_rows}x{n_cols}", "db_id": "tpcds", "rep": rep, "parquet": buffer.getvalue(),
@@ -162,12 +166,13 @@ async def run(queries: list, base_url: str, label: str, mode: str, encoding: str
                 skipped += 1
                 print(f"skip {query['question_id']}: {type(exc).__name__}: {str(exc)[:80]}", flush=True)
                 continue
+            seconds = time.perf_counter() - started - records_s
             release()
             if query.get("rep") == 0:
                 continue
             rows.append({"label": label, "question_id": query["question_id"], "db_id": query["db_id"], "rep": query.get("rep", ""), "n_rows": n_rows,
                          "reply_bytes": sum(transport.sizes), "fetched_bytes": sum(fetched),
-                         "seconds": round(time.perf_counter() - started - records_s, 6), "records_s": round(records_s, 6),
+                         "seconds": round(seconds, 6), "records_s": round(records_s, 6),
                          "chosen": chosen, "http": " ".join(e for e in transport.encodings if e)})
     return rows, skipped
 
@@ -179,6 +184,7 @@ def main() -> None:
     ap.add_argument("--exclude", default="518,701")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--tpcds", default="", help="catalog_sales as Parquet: send slices of it in place of the queries of --dev")
+    ap.add_argument("--shapes", default="", help="with --tpcds: rows x columns of each slice, as 10000x0,100000x16 (0: all columns)")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--url", default="http://localhost:8000")
     ap.add_argument("--mode", default="json", choices=("json", "jsononce", "selector"))
@@ -186,7 +192,8 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--label", default="tables")
     args = ap.parse_args()
-    queries = tpcds_queries(args.tpcds, args.reps, args.limit) if args.tpcds else bird_queries(args.dev, args.sql_field, args.limit, set(args.exclude.split(",")))
+    shapes = tuple(tuple(int(n) for n in shape.split("x")) for shape in args.shapes.split(",")) if args.shapes else TPCDS_SHAPES
+    queries = tpcds_queries(args.tpcds, args.reps, args.limit, shapes) if args.tpcds else bird_queries(args.dev, args.sql_field, args.limit, set(args.exclude.split(",")))
     rows, skipped = asyncio.run(run(queries, args.url, args.label, args.mode, args.http_encoding))
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -7,15 +7,20 @@ with the MCP server, the tool, its arguments and the result the server gave.
               server is the part of the tool name before the first underscore.
     dynamic   TokenWasteGroup/DynamicMCPBench (CC BY 4.0): traces.jsonl, reference runs over about 120 servers, each
               result stored as the server returned it, structured content included.
+    corpus    data/json_corpus (sources in its SOURCES.md): JSON benchmark files, and an hour of GH Archive events in batches,
+              each as a text result. Not agent runs: JSON of known compressibility.
 
     .venv/bin/python -m benchmarks.gateway.recordings mcpmark --model claude-sonnet-4
     .venv/bin/python -m benchmarks.gateway.recordings atlas
     .venv/bin/python -m benchmarks.gateway.recordings dynamic
+    .venv/bin/python -m benchmarks.gateway.recordings corpus
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
+import itertools
 import json
 from pathlib import Path
 
@@ -84,12 +89,33 @@ def dynamic(traces: Path):
                            "arguments": _arguments(step["arguments"]), "result": result}
 
 
+def corpus(directory: Path, batch: int = 100, limit: int = 300):
+    """JSON benchmark files as tool results of one text block: each <source>/*.json file whole, and the events of each
+    <source>/*.json.gz (one per line) `batch` to a JSON array, the first `limit` arrays. The server is the directory the
+    file is in."""
+    def call(path: Path, tool: str, part: int, text: str) -> dict:
+        return {"server": path.parent.name, "task": path.name, "tool": tool, "arguments": {"path": path.name, "part": part},
+                "result": {"content": [{"type": "text", "text": text}], "isError": False}}
+
+    for path in sorted(directory.glob("*/*.json")):
+        yield call(path, "read_file", 0, path.read_text(encoding="utf-8"))
+    for path in sorted(directory.glob("*/*.json.gz")):
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            for part in range(limit):
+                events = [line.strip() for line in itertools.islice(fh, batch)]
+                if not events:
+                    break
+                yield call(path, "list_events", part, "[" + ",".join(events) + "]")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("source", choices=("mcpmark", "atlas", "dynamic"))
+    ap.add_argument("source", choices=("mcpmark", "atlas", "dynamic", "corpus"))
     ap.add_argument("--input", help="default: where the fetch commands in the README put each dataset")
     ap.add_argument("--model", default="claude-sonnet-4", help="mcpmark only")
     ap.add_argument("--run", default="run-1", help="mcpmark only")
+    ap.add_argument("--batch", type=int, default=100, help="corpus only: events to a result")
+    ap.add_argument("--limit", type=int, default=300, help="corpus only: results per events file")
     ap.add_argument("--out")
     args = ap.parse_args()
     if args.source == "mcpmark":
@@ -97,9 +123,13 @@ def main() -> None:
         out = args.out or f"results/mcpmark/{args.model}_{args.run}.jsonl"
     elif args.source == "atlas":
         calls, out = atlas(Path(args.input or "results/mcp_atlas/MCP-Atlas.parquet")), args.out or "results/mcp_atlas/atlas.jsonl"
+    elif args.source == "corpus":
+        calls = corpus(Path(args.input or "data/json_corpus"), args.batch, args.limit)
+        out = args.out or "results/json_corpus/corpus.jsonl"
     else:
         calls = dynamic(Path(args.input or "results/dynamic_mcp_bench/traces.jsonl"))
         out = args.out or "results/dynamic_mcp_bench/dynamic.jsonl"
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
     n = 0
     with open(out, "w") as fh:
         for call in calls:
