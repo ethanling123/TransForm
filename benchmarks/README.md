@@ -10,7 +10,7 @@ Scripts that measure how the TransForm servers move tool results (bytes on the w
 |---|---|
 | `sweeps/` | The measurement scripts. `bird.py` forces each format in turn; `selector.py` lets the server choose; both work for BIRD and Spider (`--dev`, `--sql-field`). `tpcds.py` runs the TPC-DS grid, `synthetic.py` the generated tables, `codecs.py` every table codec in-process (run it with `python-server/.venv`), `media.py` image and audio codecs in-process, `payloads.py` raw/gzip/zstd/brotli/inline arms and the selector on images, speech and text through the server. |
 | `netem/` | `proxy.py`: a software network emulator (delay, bandwidth cap, loss) placed between client and server. |
-| `analysis/` | `matrix.py`, `network.py`, `codecs.py`, `media.py` and `payloads.py` turn CSVs into tables, `parity.py` diffs two servers' tool lists, `report.py` writes `REPORT.md`. |
+| `analysis/` | `matrix.py`, `network.py`, `codecs.py`, `media.py` and `payloads.py` turn CSVs into tables, `parity.py` diffs two servers' tool lists, `report.py` writes `REPORT.md` (both kept locally, not in the repository). |
 | `datasets/` | `tpcds.py`: generates TPC-DS `catalog_sales` with DuckDB. `speech.py`: synthesizes the speech clips (macOS `say` and ffmpeg). |
 | `scripts/` | Shell drivers. `run_all.sh` reproduces everything; `run_matrix.sh`, `run_dataset.sh` and `run_network.sh` are its steps; `common.sh` starts and stops servers. |
 

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Reproduce every measurement in REPORT.md, then rebuild it. Takes a few hours.
+# Reproduce every measurement in REPORT.md, then rebuild it if the report builder is present (it is kept out of the
+# repository). Takes a few hours.
 # Set SKIP_JAVA=1 to skip the Java server runs (the report's Java columns then stay as they are).
 cd "$(dirname "$0")/../.." && source benchmarks/scripts/common.sh
 
@@ -51,5 +52,5 @@ if [ -z "$SKIP_JAVA" ]; then
 fi
 
 clean_scratch
-$PY -m benchmarks.analysis.report
+[ -f benchmarks/analysis/report.py ] && $PY -m benchmarks.analysis.report
 echo ALL_DONE

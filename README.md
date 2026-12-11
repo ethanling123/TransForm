@@ -14,7 +14,7 @@ Artifact: https://github.com/shashank524/TransForm
 | `java-sdk/` | Vendored [MCP Java SDK](https://github.com/modelcontextprotocol/java-sdk) |
 | `client/` | Python MCP client library (`mcp_client.py`, `llm_client.py`) |
 | `benchmarks/` | Benchmark sweeps, network emulation, analysis, report builder and run scripts (see its README) |
-| `REPORT.md` | Results and benchmark checks for the Python server (BIRD, Spider, TPC-DS, network profiles) |
+| `REPORT.md` | Results and benchmark checks for the Python server (BIRD, Spider, TPC-DS, network profiles). The report and its builder (`benchmarks/analysis/report.py`) are kept locally and are not in this repository; the READMEs cite its sections |
 
 ## Java server
 
