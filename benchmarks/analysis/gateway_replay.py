@@ -1,12 +1,19 @@
 """Recorded runs of three agent benchmarks replayed through the gateway: bytes on the wire per benchmark and per MCP
 server, how each result was sent, and time on shaped links, against forwarding every result unchanged.
 
-Reads results/gateway/<name>_{passthrough,transform}.csv (benchmarks/scripts/run_gateway_replay.sh) and
-results/gateway/<name>_<link>_<setting>.csv (benchmarks/scripts/run_gateway_netem.sh); writes benchmarks.md, servers.md,
-arms.md, netem.md and large.md next to them, and compression.md and netem_http.md for the baseline that compresses the
-HTTP response instead (results/gateway/<name>_http_{gzip,zstd,br}.csv and <name>_<link>_http_{gzip,zstd,br}.csv),
-netem_stacked.md for the gateway with its responses compressed as well, learned.md for the link learned from the client's
-reports (the estimates from learned_link.log, the lines the replay printed) and repeats.md for the runs made three times.
+Reads results/gateway/<name>_<mode>.csv (benchmarks/scripts/run_gateway_replay.sh) and
+results/gateway/<name>_<link>_<setting>.csv (benchmarks/scripts/run_gateway_netem.sh) and writes next to them:
+
+    benchmarks.md   calls, results over the cutoff and bytes per recording
+    servers.md      the same per MCP server
+    arms.md         how results over the cutoff were sent
+    compression.md  bytes against HTTP compression of the unchanged results, and with the slim descriptor
+    netem.md        seconds per link from the selector's rules to the cost model with sampled sizes, one step at a time
+    netem_http.md   seconds per link against HTTP compression
+    repeats.md      the settings run three times: the three totals and the median
+    models.md       every MCPMark model on the shaped links
+    by_cost.md      bytes and seconds with the Content-Encoding chosen by cost
+    encodings.md    which Content-Encoding the server chose
 
     .venv/bin/python -m benchmarks.analysis.gateway_replay
 """
@@ -14,7 +21,6 @@ reports (the estimates from learned_link.log, the lines the replay printed) and 
 from __future__ import annotations
 
 import argparse
-import ast
 import csv
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -28,16 +34,10 @@ SETTINGS = (("rules", "selector"), ("rules_inline", "selector + inline rule"), (
             ("model", "delivery cost model"), ("model_cost", "delivery cost model + sampled sizes"))
 HTTP = (("http_gzip", "HTTP gzip"), ("http_zstd", "HTTP zstd"), ("http_br", "HTTP brotli"))
 AGAINST_HTTP = (*HTTP, SETTINGS[2], SETTINGS[4])
-STACKED_BYTES = (("transform_http_zstd", "gateway + HTTP zstd"), ("transform_http_br", "gateway + HTTP brotli"),
-                 ("slim", "slim gateway"), ("slim_http_br", "slim gateway + HTTP brotli"))
-BY_COST = (HTTP[1], HTTP[2], ("http_auto", "HTTP encoding by cost"), SETTINGS[4], ("slim", "slim gateway"))
-STACKED = (HTTP[1], HTTP[2], SETTINGS[4], ("model_cost_http_zstd", "model + sampled sizes + HTTP zstd"),
-           ("model_cost_http_br", "model + sampled sizes + HTTP brotli"))
-LEARNED = (("model", "model_learned", "delivery cost model"), ("model_cost", "model_cost_learned", "delivery cost model + sampled sizes"))
-REPEATED = (("passthrough", "forwarded unchanged"), ("http_zstd", "HTTP zstd"), ("http_br", "HTTP brotli"), SETTINGS[2], SETTINGS[4],
-            STACKED[4], BY_COST[2], BY_COST[4])
+SLIM = ("slim", "slim gateway")
+BY_COST = (HTTP[1], HTTP[2], ("http_auto", "HTTP encoding by cost"), SETTINGS[4], SLIM)
+REPEATED = (("passthrough", "forwarded unchanged"), HTTP[1], HTTP[2], SETTINGS[2], SETTINGS[4], BY_COST[2], SLIM)
 REPEATS = ("", "_r2", "_r3")
-SHAPES = {"lan": (1000, 2), "wan": (50, 80), "cellular": (10, 160)}  # Mbit/s and round trip in ms, as run_gateway_netem.sh shapes them
 CUTOFF = 4096
 
 
@@ -114,9 +114,9 @@ def arms_md(folder: Path) -> str:
 
 def compression_md(folder: Path) -> str:
     """Bytes on the wire as a share of the results forwarded unchanged: compression at the transport against the gateway."""
-    columns = (*HTTP, *STACKED_BYTES)
+    columns = (*HTTP, SLIM)
     lines = ["| recording | results | bytes forwarded unchanged | " + " | ".join(title for _, title in HTTP) + " | through the gateway | "
-             + " | ".join(title for _, title in STACKED_BYTES) + " |", "|---|---|---|" + "---|" * (len(columns) + 1)]
+             + SLIM[1] + " |", "|---|---|---|" + "---|" * (len(columns) + 1)]
     split = {name for name, _, _ in PER_SERVER}
     for name, title in RECORDINGS:
         pair = _pair(folder, name)
@@ -144,27 +144,6 @@ def _seconds(path: Path, keep=None) -> float | None:
     return sum(float(r["seconds"]) for r in _rows(path) if keep is None or keep(r))
 
 
-def learned_md(folder: Path, name: str = "claude-sonnet-4_run-1") -> str:
-    """The delivery cost model told its link against the same model learning it from the client's reports."""
-    log = folder / "learned_link.log"
-    learned = {}
-    for line in log.read_text().splitlines() if log.exists() else ():
-        label, _, estimate = line.partition(": link as the server learned it: ")
-        fields = ast.literal_eval(estimate)
-        learned[label] = (float(fields["link_mbps_estimate"]), float(fields["link_rtt_ms_estimate"]))
-    lines = ["| link | setting | link as shaped | link as learned | forwarded unchanged (s) | configured (s) | learned (s) |", "|---|---|---|---|---|---|---|"]
-    for link, title in LINKS:
-        was = _seconds(folder / f"{name}_{link}_passthrough.csv")
-        for configured, key, setting in LEARNED:
-            told, taught = _seconds(folder / f"{name}_{link}_{configured}.csv"), _seconds(folder / f"{name}_{link}_{key}.csv")
-            if None in (was, told, taught) or f"{name}_{link}_{key}" not in learned:
-                continue
-            mbps, rtt = learned[f"{name}_{link}_{key}"]
-            lines.append(f"| {title} | {setting} | {SHAPES[link][0]:,} Mbit/s, {SHAPES[link][1]} ms | {mbps:,.1f} Mbit/s, {rtt:.1f} ms | {was:.1f} | "
-                         f"{told:.1f} ({100 * (told / was - 1):+.0f}%) | {taught:.1f} ({100 * (taught / was - 1):+.0f}%) |")
-    return "\n".join(lines) if len(lines) > 2 else "not run"
-
-
 def models_md(folder: Path) -> str:
     """Every MCPMark model on the shaped links: forwarding unchanged, the delivery cost model with sampled sizes, HTTP brotli."""
     settings = (SETTINGS[4], HTTP[2])
@@ -180,33 +159,6 @@ def models_md(folder: Path) -> str:
                 count = sum(keep(r) for r in _rows(folder / f"{name}_{link}_passthrough.csv"))
                 lines.append(f"| {recording} | {title} | {label} ({count:,}) | {was:.1f} | "
                              + " | ".join(f"{s:.1f} ({100 * (s / was - 1):+.0f}%)" for s in runs) + " |")
-    return "\n".join(lines) if len(lines) > 2 else "not run"
-
-
-def sweep_md(folder: Path, name: str = "sweep") -> str:
-    """Results that compress poorly, by size (benchmarks/gateway/size_sweep.py): seconds summed over the results of a size."""
-    settings = (HTTP[1], SETTINGS[0], SETTINGS[1], SETTINGS[3], SETTINGS[4])
-    lines = ["| link | result as JSON | results | forwarded unchanged | " + " | ".join(title for _, title in settings)
-             + " | how the model sent it |", "|---|---|---|---|" + "---|" * (len(settings) + 1)]
-    sent = {"text_inline": "text in the reply", "+meta": "in the reply", "": "behind a link"}
-    for link, title in LINKS:
-        path = folder / f"{name}_{link}_passthrough.csv"
-        if not path.exists():
-            continue
-        base = _rows(path)
-        runs = {key: _rows(folder / f"{name}_{link}_{key}.csv") for key, _ in settings if (folder / f"{name}_{link}_{key}.csv").exists()}
-        sizes = sorted({int(r["result_bytes"]) // 1024 for r in base})
-        for size in sizes:
-            keep = [int(r["result_bytes"]) // 1024 == size for r in base]
-            was = sum(float(r["seconds"]) for r, k in zip(base, keep) if k)
-            cells = []
-            for key, _ in settings:
-                total = sum(float(r["seconds"]) for r, k in zip(runs.get(key, ()), keep) if k)
-                cells.append(f"{total:.2f} ({100 * (total / was - 1):+.0f}%)" if key in runs else "not run")
-            arms = Counter(r["arms"] for r, k in zip(runs.get("model_cost", ()), keep) if k)
-            how = ", ".join(f"{arm.split('_')[0]} {sent['+meta' if arm.endswith('+meta') else '']}" if arm != "text_inline" else sent[arm]
-                            for arm in arms)
-            lines.append(f"| {title} | {size:,} KB | {sum(keep)} | {was:.2f} | " + " | ".join(cells) + f" | {how} |")
     return "\n".join(lines) if len(lines) > 2 else "not run"
 
 
@@ -251,29 +203,6 @@ def by_cost_md(folder: Path) -> str:
     return "\n".join(lines) if len(lines) > 2 else "not run"
 
 
-def corpus_md(folder: Path, name: str = "corpus") -> str:
-    """The JSON corpus (benchmarks.gateway.recordings corpus) per source and link: bytes and seconds against forwarding unchanged."""
-    lines = ["| link | source | results | forwarded unchanged | " + " | ".join(title for _, title in BY_COST) + " |", "|---|---|---|---|" + "---|" * len(BY_COST)]
-    for link, title in LINKS:
-        path = folder / f"{name}_{link}_passthrough.csv"
-        if not path.exists():
-            continue
-        base = _rows(path)
-        runs = {key: rows for key, _ in BY_COST
-                if (folder / f"{name}_{link}_{key}.csv").exists() and len(rows := _rows(folder / f"{name}_{link}_{key}.csv")) == len(base)}
-        for source in (*sorted({r["server"] for r in base}), "all"):
-            keep = [source in ("all", r["server"]) for r in base]
-
-            def total(rows, value):
-                return sum(value(r) for r, k in zip(rows, keep) if k)
-
-            raw, was = total(base, _wire), total(base, lambda r: float(r["seconds"]))
-            cells = [f"{100 * total(runs[key], _wire) / raw:.1f}%, {total(runs[key], lambda r: float(r['seconds'])):.1f} s "
-                     f"({100 * (total(runs[key], lambda r: float(r['seconds'])) / was - 1):+.0f}%)" if key in runs else "not run" for key, _ in BY_COST]
-            lines.append(f"| {title} | {source} | {sum(keep):,} | {raw:,} bytes, {was:.1f} s | " + " | ".join(cells) + " |")
-    return "\n".join(lines) if len(lines) > 2 else "not run"
-
-
 def encodings_md(folder: Path) -> str:
     """Which Content-Encoding the server chose for the replies, per recording and link."""
     lines = ["| recording | link | replies | encoding chosen |", "|---|---|---|---|"]
@@ -313,46 +242,22 @@ def netem_md(folder: Path, name: str, recording: str, settings: tuple = SETTINGS
     return "\n".join(lines)
 
 
-def large_md(folder: Path, name: str = "mcpmark_large") -> str:
-    """The largest results only, each timed five times: seconds summed over the calls, per link and setting."""
-    settings = (("passthrough", "forwarded unchanged"), *SETTINGS[1:])
-    lines = ["| link | results | " + " | ".join(title for _, title in settings) + " |", "|---|---|" + "---|" * len(settings)]
-    for link, title in LINKS:
-        runs = {key: _rows(folder / f"{name}_{link}_{key}.csv") for key, _ in settings if (folder / f"{name}_{link}_{key}.csv").exists()}
-        if "passthrough" not in runs:
-            continue
-        was = sum(float(r["seconds"]) for r in runs["passthrough"])
-        cells = []
-        for key, _ in settings:
-            if key not in runs:
-                cells.append("not run")
-                continue
-            total = sum(float(r["seconds"]) for r in runs[key])
-            cells.append(f"{total:.1f}" + ("" if key == "passthrough" else f" ({100 * (total / was - 1):+.0f}%)"))
-        lines.append(f"| {title} | {len(runs['passthrough']):,} | " + " | ".join(cells) + " |")
-    return "\n".join(lines) if len(lines) > 2 else "not run"
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--folder", default="results/gateway")
     args = ap.parse_args()
     folder = Path(args.folder)
     out = {"benchmarks.md": benchmarks_md(folder), "servers.md": servers_md(folder), "arms.md": arms_md(folder)}
-    for file, settings in (("netem.md", SETTINGS), ("netem_http.md", AGAINST_HTTP), ("netem_stacked.md", STACKED)):
+    for file, settings in (("netem.md", SETTINGS), ("netem_http.md", AGAINST_HTTP)):
         shaped = [netem_md(folder, name, title, settings) for name, title, _ in PER_SERVER
                   if any((folder / f"{name}_{link}_passthrough.csv").exists() for link, _ in LINKS)]
         # one table: the header of the first, the rows of all
         out[file] = "\n".join([*shaped[0].splitlines()[:2], *(row for table in shaped for row in table.splitlines()[2:])]) if shaped else "not run"
-    out["large.md"] = large_md(folder)
     out["compression.md"] = compression_md(folder)
-    out["learned.md"] = learned_md(folder)
     out["repeats.md"] = repeats_md(folder)
     out["models.md"] = models_md(folder)
-    out["sweep.md"] = sweep_md(folder)
     out["by_cost.md"] = by_cost_md(folder)
     out["encodings.md"] = encodings_md(folder)
-    out["corpus.md"] = corpus_md(folder)
     for file, markdown in out.items():
         (folder / file).write_text(markdown + "\n")
         print(markdown + "\n")

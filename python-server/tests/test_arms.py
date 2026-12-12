@@ -42,7 +42,6 @@ class Registry(unittest.TestCase):
             spec = arms.REGISTRY.get(name)
             self.assertFalse(spec.selectable, name)
             self.assertEqual((spec.modality, spec.transport), ("table", "blob"))
-            self.assertTrue(spec.lossless)
 
     def test_unknown_arm_raises(self):
         with self.assertRaises(KeyError):

@@ -1,16 +1,16 @@
 """
-MCP + HTTP server for large-output benchmarking.
+MCP server with an HTTP data plane on the same origin.
 
-Run from the project root:
+Run from python-server/:
 
-    uvicorn server_app:app --reload
+    uvicorn server_app:app
 
-This exposes:
-- MCP control plane at:       http://localhost:8000/mcp
-- Parquet blob data plane at: http://localhost:8000/blobs/{result_id}.parquet
-- Parquet stream data plane at: http://localhost:8000/streams/{result_id}
-- Arrow IPC blob data plane at: http://localhost:8000/ipc-blobs/{result_id}.arrow
-- Arrow IPC stream data plane at: http://localhost:8000/ipc-streams/{result_id}
+The MCP endpoint is http://localhost:8000/mcp/mcp. A tool call returns a result in the reply or a descriptor;
+the bytes behind a descriptor are fetched from GET /data/{handle}, or from the per-arm routes listed at the end
+of this module.
+
+The module holds the result registry and its payload cache, the size hints for the selector, the MCP tools
+(SQLite queries, registered results, format selection), the data-plane endpoints and the Starlette app.
 """
 
 from __future__ import annotations
@@ -41,15 +41,9 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-# Ensure we import the local python-sdk version of mcp
-import sys
-
 ROOT = Path(__file__).parent
 # Where the server writes generated files (materialized results, benchmark outputs); defaults to the source folder.
 SCRATCH = Path(os.environ.get("TRANSFORM_SCRATCH_DIR", ROOT))
-PYTHON_SDK_SRC = ROOT / "python-sdk" / "src"
-if str(PYTHON_SDK_SRC) not in sys.path:
-    sys.path.insert(0, str(PYTHON_SDK_SRC))
 
 from mcp.server.mcpserver import MCPServer  # type: ignore  # noqa: E402
 from mcp.types import CallToolResult, TextContent  # type: ignore  # noqa: E402
@@ -66,10 +60,11 @@ from format_selector import (  # noqa: E402
     OptimizationTarget,
     SelectionContext,
     _get_network_mbps,
+    _json_obvious_winner_bytes,
     get_default_target,
     select_format_with_hints,
 )
-from hint_reference_table import HintStore  # noqa: E402
+from hint_reference_table import HintStore, stable_key_json  # noqa: E402
 
 if cost_model.enabled():
     cost_model.calibrate()  # a fraction of a second; done here so the first request does not pay for it
@@ -94,21 +89,14 @@ class ResultConfig:
     raw_gzip_path: Path | None = None
     # Compressed copies for the zstd/brotli arms, keyed by arm name (shared with derived configs).
     raw_codec_paths: Dict[str, Path] = field(default_factory=dict)
-    # Pre-computed describe hints, populated at registration time so
-    # describe_result_formats / large_result_auto are O(1) dict lookup
-    # for the common (default codec, default rows_per_chunk) tuple.
-    # Wrapper carries the codec/rows_per_chunk it was computed for so
-    # non-default requests fall through to the live compute path.
+    # Size hints computed at registration for the default codecs and rows_per_chunk, stored with the
+    # settings they were computed for so that a request with other settings computes its own.
     cached_hints: Optional[Dict[str, Any]] = None
-    # Round-2 server payload cache (Fix F7). Each field is populated
-    # eagerly at registration time when the body is in memory, then
-    # consulted by the hot-path readers (`large_json`, parquet/IPC blob
-    # endpoints, `_resolve_dataframe`). Bounded globally by
-    # `RESULT_CACHE_MAX_BYTES` via `_PAYLOAD_CACHE_LRU`.
+    # Payload cache, filled at registration while the body is in memory and read by `large_json`, the
+    # blob endpoints and `_resolve_dataframe`. Bounded by `RESULT_CACHE_MAX_BYTES` via `_PAYLOAD_CACHE_LRU`.
     cached_dataframe: Optional["pd.DataFrame"] = None
     cached_arrow_table: Optional["pa.Table"] = None
     cached_json_records: Optional[List[Dict[str, Any]]] = None
-    cached_json_bytes: Optional[int] = None
     cached_parquet_blob_bytes: Optional[bytes] = None
     cached_arrow_ipc_blob_bytes: Optional[bytes] = None
     # Codec the cached blob bytes were encoded under (so requests for a
@@ -152,18 +140,13 @@ _HINTS_CACHE_MAX = 512
 _HINT_STORE = HintStore.default()
 
 
-# ----- Round-2 (F7): bounded payload cache for materialized result_ids ------------
-# We keep an in-memory cache of the decoded DataFrame / Arrow table / encoded
-# bytes for each materialized result_id, so the hot paths
-# (`large_json`, `large_parquet_blob`, `large_arrow_ipc_blob`, the HTTP blob
-# endpoints, and `describe_result_formats` via `_resolve_dataframe`) avoid
-# `pd.read_parquet` and re-encoding on every request.
+# ----- Bounded payload cache for materialized result_ids --------------------------
+# The decoded DataFrame, the Arrow table and the encoded bytes of each materialized result_id are kept in
+# memory so that requests do not call `pd.read_parquet` or re-encode.
 #
-# Bounds: total cached bytes across all entries kept under
-# `RESULT_CACHE_MAX_BYTES` (default 64 MB). When a registration would push
-# the total past the cap, we evict the least recently used entries' cache
-# fields (keeping the ResultConfig and its `cached_hints` so describe still
-# works fast — only the bigger payload buffers are dropped).
+# The total across all entries stays under `RESULT_CACHE_MAX_BYTES` (default 64 MB). When a registration
+# would exceed it, the least recently used entries lose their payload buffers; their ResultConfig and
+# `cached_hints` stay, so describing them is still cheap.
 _PAYLOAD_CACHE_LRU: "OrderedDict[str, int]" = OrderedDict()
 _PAYLOAD_CACHE_TOTAL_BYTES: int = 0
 
@@ -255,14 +238,10 @@ def _populate_materialized_caches(
     hints: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
-    F2 + F7 + F10: at registration time, populate `cached_hints` and the
-    payload caches (DataFrame, Arrow table, JSON records, encoded blob bytes)
-    for the default codec tuple, then record the entry size in the LRU.
+    Fill `cached_hints` and the payload caches (DataFrame, Arrow table, JSON records, encoded blobs) for
+    the default codecs at registration, then record the entry's size in the LRU.
 
-    Called from both `register_materialized_endpoint` (POST /materialized)
-    and `bird_query_materialize` so every materialized result_id starts
-    primed. Best-effort: any single sub-step failure leaves that cache
-    field as `None` and falls back to the live compute path.
+    Best-effort: a step that fails leaves its cache field as `None`, and the request computes it instead.
     """
     default_comp = _get_default_compression()
     default_enc_strat = _get_default_encoding_strategy()
@@ -274,11 +253,9 @@ def _populate_materialized_caches(
         except Exception:
             table = None
 
-    # F7: store DataFrame + Arrow table.
     cfg.cached_dataframe = df
     cfg.cached_arrow_table = table
 
-    # F2: hints (re-uses table when present so we don't re-encode).
     try:
         if hints is None:
             hints = _compute_tabular_size_hints_from_df(
@@ -301,25 +278,16 @@ def _populate_materialized_caches(
     # Sized from a sample: leave the blobs to be encoded when one of them is fetched.
     eager = not (hints or {}).get("sampled_rows")
 
-    # F7: cache JSON records when the payload is small enough that storing
-    # them is cheap (this is the BIRD common case: <= SMALL_PAYLOAD_CELLS).
+    # JSON records are kept only for small results, where storing them is cheap (most BIRD results).
     try:
         n_rows = len(df)
         n_cols = len(df.columns)
         if n_rows * n_cols <= SMALL_PAYLOAD_CELLS:
             cfg.cached_json_records = df.to_dict(orient="records")
-            try:
-                cfg.cached_json_bytes = len(
-                    json.dumps(cfg.cached_json_records).encode("utf-8")
-                )
-            except Exception:
-                cfg.cached_json_bytes = None
     except Exception:
         cfg.cached_json_records = None
 
-    # F7: cache encoded Parquet bytes for the default codec. If the caller
-    # already had encoded bytes (e.g., bird_query_materialize re-uses the
-    # bytes it just wrote to disk), prefer those.
+    # A caller that already has the Parquet bytes (bird_query_materialize has just written them) passes them in.
     try:
         if parquet_bytes is not None:
             cfg.cached_parquet_blob_bytes = parquet_bytes
@@ -332,7 +300,6 @@ def _populate_materialized_caches(
         cfg.cached_parquet_blob_bytes = None
         cfg.cached_parquet_codec = None
 
-    # F7: cache encoded Arrow IPC bytes for the default codec.
     try:
         if table is not None and eager:
             cfg.cached_arrow_ipc_blob_bytes = _encode_arrow_ipc_file(
@@ -373,21 +340,16 @@ def _hints_db_disabled() -> bool:
 
 def _tabular_hints_key(
     *,
-    kind: str,
     n_rows: int,
     n_cols: int,
     rows_per_chunk: int,
     parquet_compression: str,
     parquet_encoding_strategy: str,
     arrow_ipc_compression: str,
-    result_id: Optional[str],
-    materialized_path: Optional[Path],
 ) -> Dict[str, Any]:
-    """
-    Stable key for looking up cached/precomputed tabular format size hints.
-    """
-    key: Dict[str, Any] = {
-        "kind": kind,
+    """Key under which the size hints of a synthetic table shape are cached."""
+    return {
+        "kind": "tabular",
         "n_rows": int(n_rows),
         "n_cols": int(n_cols),
         "rows_per_chunk": int(rows_per_chunk),
@@ -395,18 +357,7 @@ def _tabular_hints_key(
         "parquet_encoding_strategy": parquet_encoding_strategy,
         "arrow_ipc_compression": arrow_ipc_compression,
     }
-    if result_id is not None:
-        key["result_id"] = result_id
-    if materialized_path is not None and materialized_path.is_file():
-        st = materialized_path.stat()
-        key["materialized_path"] = str(materialized_path)
-        key["materialized_mtime_ns"] = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
-        key["materialized_size"] = int(st.st_size)
-    return key
 
-
-def _stable_key_json(key: Dict[str, Any]) -> str:
-    return json.dumps(key, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 # Directory for uploaded Parquet files registered via POST /materialized
 MATERIALIZED_DIR = SCRATCH / "data" / "materialized"
@@ -493,7 +444,6 @@ def _generate_dataframe(n_rows: int, n_cols: int, *, offset: int = 0) -> pd.Data
     data: Dict[str, Any] = {"row_id": index}
 
     for j in range(n_cols):
-        # Simple column pattern: linear + some variation
         data[f"col_{j}"] = index * (j + 1) + j
 
     return pd.DataFrame(data)
@@ -514,12 +464,9 @@ def _load_materialized_dataframe(
 def _resolve_dataframe(
     config: ResultConfig, *, offset: int = 0, limit: int | None = None,
 ) -> pd.DataFrame:
-    """Return the DataFrame backing a ResultConfig — materialized or generated.
+    """Return the DataFrame backing a ResultConfig, materialized or generated.
 
-    Round-2 (F7): when the materialized DataFrame is cached on the
-    `ResultConfig` (populated at registration), serve from cache and skip
-    the `pd.read_parquet` round-trip. Slicing for offset/limit happens on
-    the cached DataFrame.
+    A DataFrame cached at registration is used in place of `pd.read_parquet`, and offset and limit slice it.
     """
     if config.cached_dataframe is not None:
         df = config.cached_dataframe
@@ -550,13 +497,11 @@ VALID_ENCODING_STRATEGIES = {"default", "data_driven"}
 
 
 def _get_default_compression() -> str:
-    """Read PARQUET_COMPRESSION env var; default 'zstd'."""
     raw = os.environ.get("PARQUET_COMPRESSION", "zstd").strip().lower()
     return raw if raw in VALID_COMPRESSIONS else "zstd"
 
 
 def _get_default_encoding_strategy() -> str:
-    """Read PARQUET_ENCODING_STRATEGY env var; default 'default'."""
     raw = os.environ.get("PARQUET_ENCODING_STRATEGY", "default").strip().lower()
     return raw if raw in VALID_ENCODING_STRATEGIES else "default"
 
@@ -572,7 +517,6 @@ VALID_ARROW_IPC_COMPRESSIONS = {"none", "lz4", "zstd"}
 
 
 def _get_default_arrow_ipc_compression() -> str:
-    """Read ARROW_IPC_COMPRESSION env var; default 'zstd'."""
     raw = os.environ.get("ARROW_IPC_COMPRESSION", "zstd").strip().lower()
     return raw if raw in VALID_ARROW_IPC_COMPRESSIONS else "zstd"
 
@@ -592,11 +536,7 @@ def _get_parquet_blob_bytes(
     compression: str = "snappy",
     encoding_strategy: str = "default",
 ) -> bytes:
-    """
-    Return Parquet-encoded blob bytes for the full dataset.
-
-    Cached by (n_rows, n_cols, compression, encoding_strategy).
-    """
+    """Parquet bytes of the whole synthetic table."""
     df = _generate_dataframe(n_rows=n_rows, n_cols=n_cols)
     table = pa.Table.from_pandas(df, preserve_index=False)
     return _encode_parquet(table, compression, encoding_strategy)
@@ -611,11 +551,7 @@ def _get_parquet_chunk_bytes(
     compression: str = "snappy",
     encoding_strategy: str = "default",
 ) -> bytes:
-    """
-    Return Parquet-encoded chunk bytes for a slice of the dataset.
-
-    Cached by (n_rows, n_cols, offset, this_rows, compression, encoding_strategy).
-    """
+    """Parquet bytes of one chunk of the synthetic table."""
     df = _generate_dataframe(n_rows=this_rows, n_cols=n_cols, offset=offset)
     table = pa.Table.from_pandas(df, preserve_index=False)
     return _encode_parquet(table, compression, encoding_strategy)
@@ -647,24 +583,8 @@ def _get_arrow_ipc_chunk_bytes(
     return _encode_arrow_ipc_file(table, ipc_compression)
 
 
-# Threshold (in cells = n_rows * n_cols) below which we always compute exact
-# JSON byte size with json.dumps. Above it we use a fast estimator (Fix 3).
+# Up to this many cells (n_rows * n_cols) the JSON size is measured with json.dumps; above it, estimated.
 SMALL_PAYLOAD_CELLS = 4096
-
-# Hints byte threshold: when materialized JSON is at or below this, the format
-# selector can pick "json" without ever looking at parquet/IPC sizes (Fix 4).
-# Override via env FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES.
-JSON_OBVIOUS_WINNER_BYTES_DEFAULT = 4096
-
-
-def _json_obvious_winner_bytes() -> int:
-    raw = os.environ.get("FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES", "").strip()
-    if raw:
-        try:
-            return max(0, int(raw))
-        except ValueError:
-            pass
-    return JSON_OBVIOUS_WINNER_BYTES_DEFAULT
 
 
 def _format_hints_skip_large_for_small() -> bool:
@@ -756,11 +676,9 @@ def _compute_tabular_size_hints_from_df(
     table: Optional[pa.Table] = None,
 ) -> Dict[str, Any]:
     """
-    Compute size hints from a concrete DataFrame (and optional pre-built Arrow
-    table). When the JSON byte size is at or below the obvious-winner threshold
-    AND ``FORMAT_HINTS_SKIP_LARGE_FORMATS_FOR_SMALL`` is enabled, skip the
-    Parquet and Arrow IPC encodes entirely and return placeholder large bytes
-    so the format selector still picks JSON (Fix 4).
+    Compute size hints from a DataFrame (and its Arrow table, if the caller has one). When the JSON is at or
+    below the inline cutoff and ``FORMAT_HINTS_SKIP_LARGE_FORMATS_FOR_SMALL`` is on, the Parquet and Arrow IPC
+    encodes are skipped and placeholder sizes are returned, large enough that the selector picks JSON.
     """
     n_rows = len(df)
     n_cols = len(df.columns)
@@ -949,16 +867,13 @@ def _get_tabular_size_hints_cached(
     ipc_comp: str,
 ) -> Dict[str, Any]:
     """
-    Cache → compute.
+    Size hints from a cache, computed on a miss.
 
-    For result_id requests we go straight through the in-memory
-    ResultConfig.cached_hints (populated at registration). The persisted
-    SQLite HintStore is bypassed for result_id since each result_id is
-    process-local; reopening a fresh SQLite connection per call is pure
-    overhead (Fix 1).
+    A result_id uses the hints stored on its ResultConfig at registration. It does not use the SQLite
+    HintStore: a result_id lives only in this process, so a database lookup per call would be wasted.
 
-    For synthetic (no result_id) shapes we keep the in-process key-json
-    cache and the SQLite store, since identical shapes recur across runs.
+    A synthetic shape (no result_id) uses the in-process cache and the SQLite store, since identical
+    shapes recur across runs.
     """
     if result_id is not None:
         cfg = RESULT_REGISTRY.get(result_id)
@@ -973,7 +888,7 @@ def _get_tabular_size_hints_cached(
         ):
             return cfg.cached_hints["hints"]  # type: ignore[index]
 
-        # Cache miss (non-default codec/rows_per_chunk, or pre-fix registration).
+        # Cache miss: the request asks for a codec or rows_per_chunk other than the default.
         computed = _compute_tabular_size_hints(
             n_rows=n_rows,
             n_cols=n_cols,
@@ -996,17 +911,14 @@ def _get_tabular_size_hints_cached(
 
     # Synthetic (no result_id) path: keep the existing in-memory + SQLite caches.
     key = _tabular_hints_key(
-        kind="tabular",
         n_rows=n_rows,
         n_cols=n_cols,
         rows_per_chunk=rows_per_chunk,
         parquet_compression=comp,
         parquet_encoding_strategy=enc_strat,
         arrow_ipc_compression=ipc_comp,
-        result_id=None,
-        materialized_path=None,
     )
-    key_json = _stable_key_json(key)
+    key_json = stable_key_json(key)
 
     cached = _hints_cache_get(key_json)
     if isinstance(cached, dict):
@@ -1194,9 +1106,8 @@ def bird_query_materialize(
         encoding_strategy=enc_strat,
         materialized_path=path,
     )
-    # F7 + F10: pre-populate hints and payload caches so describe / large_json
-    # / large_result_auto / blob endpoints all skip the Parquet re-read. We
-    # already have `table` and `pq_bytes` at the default codec; reuse them.
+    # `table` and `pq_bytes` are already at the default codec, so the caches are filled from them and later
+    # calls do not read the Parquet file back.
     try:
         _populate_materialized_caches(
             cfg,
@@ -1224,8 +1135,7 @@ def bird_query_auto(
     """
     Execute BIRD SQL on the server and return the payload using one-shot server-side selection.
 
-    Internally materializes once and delegates to large_result_auto so the response
-    shape matches docs/server_side_format_selection.md.
+    Materializes the result once and delegates to large_result_auto, so the response has the same shape.
     """
     mat = bird_query_materialize(db_id=db_id, sql=sql, max_rows=max_rows)
     rid = str(mat.get("result_id") or "")
@@ -1253,21 +1163,14 @@ def bird_query_run_inline(
     max_rows: int = 500_000,
 ) -> CallToolResult:
     """
-    Round-2 (F9): execute BIRD SQL + select format + return payload in a *single*
-    MCP round trip, avoiding the wasted Parquet disk write when JSON wins.
+    Execute BIRD SQL, select the format and return the payload in one MCP round trip.
 
-    Workflow:
+    The size hints are built in memory and go through the same selector as `large_result_auto`. If JSON is
+    chosen, which is the case for most BIRD queries, the records are returned in the reply and nothing is
+    written to disk. Otherwise the Parquet file is written, a ResultConfig is registered with its caches
+    filled, and a descriptor of the same shape as `large_result_auto`'s is returned.
 
-    1. Execute SQL on the SQLite db.
-    2. Build size hints in memory (no disk).
-    3. Run the same `select_format_with_hints` selector as `large_result_auto`.
-    4. If chosen format is JSON: return inline records (no parquet, no
-       result_id allocated, no disk I/O). This is the BIRD common case.
-    5. Otherwise: persist parquet, register a ResultConfig with caches
-       primed, and return a descriptor whose shape matches `large_result_auto`.
-
-    Compared to `bird_query_auto` this saves one parquet encode + one disk
-    write on the JSON path (which is ~99% of BIRD queries).
+    Unlike `bird_query_auto`, the JSON path pays for no Parquet encode and no disk write.
     """
     db_path = _resolve_bird_sqlite_path(db_id)
     if db_path is None:
@@ -1332,19 +1235,13 @@ def bird_query_run_inline(
     plan = _delivery_plan(sel_target, hints_for_select, hints, resolved_rows, rows_per_chunk)
     chosen = plan.arm if plan is not None else select_format_with_hints(sel_ctx, hints_for_select)
 
-    # Fast path: inline JSON without a parquet disk write or result_id alloc.
+    # JSON goes into the reply with no Parquet file and no result_id, unless it is over the JSON cell cap.
     if chosen == "json":
-        try:
-            cap = _json_cells_cap()
-            cells = resolved_rows * resolved_cols
-            if cap is not None and cells > cap:
-                raise ValueError(
-                    f"Result too large for JSON ({cells} cells > {cap})"
-                )
-            records = df.to_dict(orient="records")
-        except Exception:
+        cap = _json_cells_cap()
+        if cap is not None and resolved_rows * resolved_cols > cap:
             chosen = "parquet_blob"
         else:
+            records = df.to_dict(orient="records")
             structured = {
                 "payload_kind": "tabular",
                 "chosen_format": "json",
@@ -1357,9 +1254,8 @@ def bird_query_run_inline(
                 structured_content=structured,
             )
 
-    # Slow path: chosen format needs a backing result_id + disk file. Persist
-    # parquet now, prime caches, and delegate to large_result_auto's
-    # descriptor branches via the `result_id` we just allocated.
+    # Any other format needs a result_id backed by a file: write the Parquet, fill the caches and let
+    # large_result_auto build the descriptor.
     pq_bytes = _encode_parquet(table, comp, enc_strat)
     results_dir = SCRATCH / "results"
     mid = str(uuid.uuid4())
@@ -1415,7 +1311,6 @@ def large_json(
         config = RESULT_REGISTRY.get(result_id)
         if config is None:
             raise ValueError(f"Unknown result_id: {result_id}")
-        # F7: serve the pre-built records list when present (BIRD hot path).
         if config.cached_json_records is not None:
             _payload_cache_touch(result_id)
             return config.cached_json_records
@@ -1704,9 +1599,8 @@ def describe_result_formats(
     prefer_streaming: bool = False,
 ) -> CallToolResult:
     """
-    Return format hints (approx bytes per format) for Workflow A (client-driven
-    format selection).  When *result_id* refers to a materialized result the
-    hints reflect the real data.
+    Return format hints (approximate bytes per format) for client-driven format selection. When *result_id*
+    refers to a materialized result the hints reflect the real data.
 
     Optional *optimization_target* (min_bytes | min_latency | min_time_to_first_rows)
     and *prefer_streaming* are used with the same logic as format_selector
@@ -1866,7 +1760,7 @@ def describe_and_fetch_result(
 
 
 
-# ----- Inline binary transport (experimental) -------------------------------------
+# ----- Inline binary transport ----------------------------------------------------
 # A blob arm normally costs the tool call plus a second request to fetch the bytes. For a small payload the bytes can ride
 # in the tool result instead, in `_meta` (not in the content a host shows the model), saving the descriptor round trip
 # and a connection. Off unless FORMAT_INLINE_MAX_BYTES > 0.
@@ -2026,13 +1920,9 @@ def large_result_auto(
     result_id: Optional[str] = None,
     optimization_target: Optional[str] = None,
     prefer_streaming: bool = False,
-    consumer: Optional[str] = None,
 ) -> CallToolResult:
     """
     One-shot server-side format selection: choose the best representation and return it.
-
-    `consumer` (Python server only) says what will read an image or audio payload: "vision" gets the image scaled to a
-    vision model's input limits, "asr" gets 16 kHz mono audio. Both are lossy for the original file; omit it to keep it.
 
     This is the "one MCP round trip" path: the client sends (result_id or shape) and
     optimization_target; the server returns payload + chosen_format + decode hints.
@@ -2043,22 +1933,6 @@ def large_result_auto(
         if cfg is not None and cfg.payload_kind == "unstructured":
             if cfg.raw_path is None or not cfg.raw_path.is_file():
                 raise ValueError(f"Unstructured result_id missing file: {result_id}")
-            if consumer:
-                wanted = {"vision": ("image_fit_blob", "image/"), "asr": ("audio_16k_blob", "audio/")}.get(consumer.strip().lower())
-                if wanted is None:
-                    raise ValueError(f"Unknown consumer {consumer!r}; use 'vision' or 'asr'")
-                if (cfg.raw_mime_type or "").startswith(wanted[1]):
-                    desc = fetch_arm(wanted[0], result_id).structured_content or {}
-                    return CallToolResult(
-                        content=[TextContent(type="text", text=f"Returning {wanted[0]} descriptor (lossy, for {consumer}): {desc.get('url')}")],
-                        structured_content={
-                            "payload_kind": "unstructured",
-                            "chosen_format": wanted[0],
-                            "payload": {"kind": "descriptor", **desc},
-                            "decode": {"encoding": "raw_bytes", "transport": "http_blob", "url": desc.get("url"),
-                                       "mime_type": desc.get("mime_type"), "lossless": False, "consumer": consumer},
-                        },
-                    )
             if optimization_target:
                 try:
                     sel_target = OptimizationTarget(optimization_target.strip().lower())
@@ -2180,7 +2054,6 @@ def large_result_auto(
                     lambda: _raw_gzip_blob(cfg, result_id), None, descriptor["mime_type"], in_meta,
                 )
 
-            # raw_blob default
             new_id = str(uuid.uuid4())
             RESULT_REGISTRY[new_id] = ResultConfig(
                 n_rows=0,
@@ -2218,7 +2091,6 @@ def large_result_auto(
                 lambda: cfg.raw_path.read_bytes(), int(unstructured["raw_bytes"]), descriptor["mime_type"], in_meta,
             )
 
-    # Tabular branch.
     comp = _get_default_compression()
     enc_strat = _get_default_encoding_strategy()
     ipc_comp = _get_default_arrow_ipc_compression()
@@ -2295,7 +2167,7 @@ def large_result_auto(
     if chosen == "json":
         try:
             records = large_json(resolved_rows, resolved_cols, result_id=result_id)
-        except Exception:
+        except ValueError:  # over the JSON cell cap
             chosen = "parquet_blob"
         else:
             structured = {
@@ -2406,7 +2278,6 @@ def large_result_auto(
             hints_for_select["arrow_ipc_bytes"], "application/vnd.apache.arrow.file", in_meta,
         )
 
-    # parquet_blob default
     desc = large_parquet_blob(
         resolved_rows,
         resolved_cols,
@@ -2483,7 +2354,6 @@ def _parquet_blob_data(config: ResultConfig, result_id: str) -> bytes:
     comp = config.compression or _get_default_compression()
     enc_strat = config.encoding_strategy or _get_default_encoding_strategy()
     if config.cached_parquet_blob_bytes is not None and config.cached_parquet_codec == (comp, enc_strat):
-        # F7: serve pre-encoded Parquet bytes from registration.
         _payload_cache_touch(result_id)
         return config.cached_parquet_blob_bytes
     if config.materialized_path is not None:
@@ -2529,7 +2399,6 @@ def _stream_parquet_chunks(config: ResultConfig):
     offset = 0
 
     if config.materialized_path is not None or config.cached_dataframe is not None:
-        # F7: prefer the cached DataFrame; fall through to disk read when missing.
         # Slice the cached Arrow table (zero-copy) and derive the encodings once; converting a DataFrame slice for
         # every chunk cost about 90 ms per 8K-row chunk of a 34-column table.
         full_table = _resolve_arrow_table(config)
@@ -2584,7 +2453,6 @@ def _ipc_blob_data(config: ResultConfig, result_id: str) -> bytes:
     if ipc_comp not in VALID_ARROW_IPC_COMPRESSIONS:
         ipc_comp = "none"
     if config.cached_arrow_ipc_blob_bytes is not None and config.cached_arrow_ipc_codec == ipc_comp:
-        # F7: serve pre-encoded Arrow IPC bytes from registration.
         _payload_cache_touch(result_id)
         return config.cached_arrow_ipc_blob_bytes
     if config.materialized_path is not None:
@@ -2899,7 +2767,7 @@ def _serve_table_codec_arm(cfg: ResultConfig, spec: "arms.ArmSpec") -> Response:
     media_type = spec.mime_type
     if spec.container == "parquet":
         data = arms.encode_parquet(table, spec.codec, spec.level, cfg.encoding_strategy or _get_default_encoding_strategy())
-    elif spec.container in ("json", "csv"):
+    elif spec.container == "json":
         if spec.name == "json_zstd_blob" and cfg.cached_text_body is not None:
             data, raw_bytes = cfg.cached_text_body
         else:
@@ -2909,14 +2777,6 @@ def _serve_table_codec_arm(cfg: ResultConfig, spec: "arms.ArmSpec") -> Response:
     else:
         data = arms.encode_arrow_ipc(table, spec.codec)
     return Response(content=data, media_type=media_type, headers={**headers, "X-Benchmark-Bytes": str(len(data))})
-
-
-def _serve_media_arm(cfg: ResultConfig, spec: "arms.ArmSpec") -> Response:
-    transform, mime = arms.MEDIA_TRANSFORMS[spec.name]
-    original = cfg.raw_path.read_bytes()
-    data = transform(original)
-    return Response(content=data, media_type=mime,
-                    headers={"X-Benchmark-Bytes": str(len(data)), "X-Original-Bytes": str(len(original))})
 
 
 async def data_endpoint(request) -> Response:
@@ -2936,8 +2796,6 @@ async def data_endpoint(request) -> Response:
     legacy = _LEGACY_ENDPOINTS.get(spec.name)
     if legacy:
         response = await legacy(request)
-    elif spec.name in arms.MEDIA_TRANSFORMS:
-        response = _serve_media_arm(cfg, spec)
     else:
         response = _serve_table_codec_arm(cfg, spec)
     if isinstance(response, StreamingResponse):
@@ -3020,16 +2878,9 @@ def fetch_arm(arm: str, result_id: str) -> CallToolResult:
             raw_codec_paths=src.raw_codec_paths,
             arm=arm,
         )
-        if arm in arms.MEDIA_TRANSFORMS:
-            wanted = "image/" if arm == "image_fit_blob" else "audio/"
-            if not (src.raw_mime_type or "").startswith(wanted):
-                raise ValueError(f"{arm} needs a {wanted}* payload; {result_id} is {src.raw_mime_type}")
-            descriptor = {"mode": arm, "id": new_id, "url": _url(f"/data/{new_id}"),
-                          "mime_type": arms.MEDIA_TRANSFORMS[arm][1], "lossless": False}
-        else:
-            route = {"raw_blob": "raw", "gzip_blob": "raw-gzip", "zstd_blob": "raw-zstd", "brotli_blob": "raw-brotli"}[arm]
-            descriptor = {"mode": arm, "id": new_id, "url": _url(f"/{route}/{new_id}"),
-                          "mime_type": src.raw_mime_type or "application/octet-stream"}
+        route = {"raw_blob": "raw", "gzip_blob": "raw-gzip", "zstd_blob": "raw-zstd", "brotli_blob": "raw-brotli"}[arm]
+        descriptor = {"mode": arm, "id": new_id, "url": _url(f"/{route}/{new_id}"),
+                      "mime_type": src.raw_mime_type or "application/octet-stream"}
     _add_arm_fields(descriptor, arm)
     return CallToolResult(
         content=[TextContent(type="text", text=f"{arm} descriptor: {descriptor['data_url']}")],
@@ -3092,10 +2943,8 @@ async def register_materialized_endpoint(request) -> Response:
         materialized_path=path,
     )
 
-    # Fix 2 + F7: pre-compute size hints AND payload caches while the
-    # Parquet body is still in memory. This eliminates the describe-time
-    # re-read + encode round trip on the hot path AND lets every later
-    # `large_json` / parquet/IPC blob fetch serve from cache.
+    # Fill the size hints and the payload caches while the Parquet body is still in memory, so that
+    # describing or fetching the result later does not read and encode it again.
     try:
         table = pf.read()  # uses the already-opened ParquetFile
         df = table.to_pandas()
@@ -3306,7 +3155,7 @@ def generic_result_auto(
 
 # ----- Authentication (API key / Bearer token) -----------------------------------
 # When MCP_API_KEY is set, all requests must include: Authorization: Bearer <MCP_API_KEY>
-# When unset, no authentication is required (backward compatible).
+# When unset, no authentication is required.
 
 
 def _origin() -> str:
@@ -3401,9 +3250,6 @@ class PyinstrumentMiddleware:
 
         method = scope.get("method", "GET")
         raw_path = scope.get("path", "/") or "/"
-        # Detect MCP tool calls so the per-request file name carries the tool name.
-        # MCP tool calls go through POST /mcp/mcp; we tag the body's "method" field
-        # later by reading the wrapped body. Cheaper: attach a counter.
         self._counter += 1
         seq = self._counter
         safe_path = raw_path.strip("/").replace("/", "_") or "root"

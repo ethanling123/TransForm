@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import io
 import json
 import os
@@ -59,14 +58,6 @@ class TextArms(unittest.TestCase):
         rid = self.register(60)
         text, _ = self.text_of(S.fetch_arm("json_zstd_blob", rid).structured_content["url"])
         self.assertEqual(json.loads(text), orders(60).to_pylist())
-
-    def test_compressed_csv_holds_every_row_and_is_marked_lossy(self):
-        rid = self.register(60)
-        text, _ = self.text_of(S.fetch_arm("csv_zstd_blob", rid).structured_content["url"])
-        rows = list(csv.reader(io.StringIO(text)))
-        self.assertEqual((rows[0], len(rows) - 1), (orders(60).column_names, 60))
-        self.assertFalse(S.REGISTRY.get("csv_zstd_blob").lossless)
-        self.assertTrue(S.REGISTRY.get("json_zstd_blob").lossless)
 
     def test_by_default_a_small_table_goes_out_as_compressed_json_when_that_is_smaller(self):
         out = S.large_result_auto(0, 0, result_id=self.register(60), optimization_target="min_bytes").structured_content

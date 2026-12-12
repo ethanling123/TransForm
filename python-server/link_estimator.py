@@ -1,4 +1,4 @@
-"""Effective link throughput learned from what clients report (experimental, off unless FORMAT_LEARN_LINK=1).
+"""Effective link throughput learned from what clients report (off unless FORMAT_LEARN_LINK=1).
 
 The server cannot see when a client finishes receiving, so the client reports the bytes it downloaded and how long that
 took through `record_format_outcome`. The estimate is the median of the most recent rates from downloads large enough that

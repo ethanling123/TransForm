@@ -13,7 +13,7 @@ from statistics import median
 
 LINKS = (("lan", "LAN"), ("wan", "WAN"), ("cellular", "cellular"))
 SETTINGS = (("json", "JSON, records twice"), ("jsononce", "JSON, records once"), ("jsononce_http_zstd", "once + HTTP zstd"),
-            ("jsononce_http_br", "once + HTTP brotli"), ("selector", "selector"), ("model_cost", "delivery cost model + sampled sizes"))
+            ("jsononce_http_br", "once + HTTP brotli"), ("selector", "selector"), ("model_cost", "delivery cost model + codec trial"))
 
 
 def _read(path: Path) -> list:

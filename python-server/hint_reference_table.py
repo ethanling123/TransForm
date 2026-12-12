@@ -1,9 +1,8 @@
 """
-Persisted reference table for format hint estimates and observed outcomes.
+Persisted size hints for synthetic table shapes.
 
-This is intentionally simple: a small SQLite DB keyed by a stable JSON key.
-It lets the server avoid recomputing expensive encode-size estimates for
-repeat requests (especially for materialized result_id).
+A small SQLite table keyed by a stable JSON key, so that the server does not encode the same synthetic
+shape again to learn its sizes. Registered results keep their hints on the ResultConfig and do not use it.
 """
 
 from __future__ import annotations
@@ -45,20 +44,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS format_outcomes (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          key_json TEXT NOT NULL,
-          outcome_json TEXT NOT NULL,
-          created_at REAL NOT NULL
-        )
-        """
-    )
     conn.commit()
 
 
-def _stable_key_json(key: dict[str, Any]) -> str:
+def stable_key_json(key: dict[str, Any]) -> str:
     return json.dumps(key, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -71,7 +60,7 @@ class HintStore:
         return cls(db_path=_default_db_path())
 
     def get(self, key: dict[str, Any]) -> Optional[HintsDict]:
-        key_json = _stable_key_json(key)
+        key_json = stable_key_json(key)
         conn = _connect(self.db_path)
         try:
             _ensure_schema(conn)
@@ -91,7 +80,7 @@ class HintStore:
             conn.close()
 
     def upsert(self, key: dict[str, Any], hints: HintsDict) -> None:
-        key_json = _stable_key_json(key)
+        key_json = stable_key_json(key)
         hints_json = json.dumps(hints, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         conn = _connect(self.db_path)
         try:
@@ -109,22 +98,3 @@ class HintStore:
             conn.commit()
         finally:
             conn.close()
-
-    def record_outcome(self, key: dict[str, Any], outcome: dict[str, Any]) -> None:
-        """
-        Store an observed outcome (bytes/latency/ttfr etc.) so later tooling can
-        update the reference table or calibrations.
-        """
-        key_json = _stable_key_json(key)
-        outcome_json = json.dumps(outcome, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        conn = _connect(self.db_path)
-        try:
-            _ensure_schema(conn)
-            conn.execute(
-                "INSERT INTO format_outcomes(key_json, outcome_json, created_at) VALUES(?, ?, ?)",
-                (key_json, outcome_json, time.time()),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-

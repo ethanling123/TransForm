@@ -1,4 +1,4 @@
-"""Regression tests for the changes made when restoring the Python server.
+"""Tests for SQLite query handling, cache sharing between derived results, and the BIRD tools.
 
 Run from python-server/:  .venv/bin/python -m unittest discover -s tests -v
 """

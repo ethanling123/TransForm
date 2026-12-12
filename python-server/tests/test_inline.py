@@ -1,4 +1,4 @@
-"""The experimental inline-in-_meta transport (FORMAT_INLINE_MAX_BYTES).
+"""The inline-in-_meta transport (FORMAT_INLINE_MAX_BYTES).
 
 Run from python-server/:  .venv/bin/python -m unittest discover -s tests -v
 """

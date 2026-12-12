@@ -1,16 +1,11 @@
 # TransForm Python server
 
-Python implementation of the TransForm MCP server: a control plane (small JSON over MCP) plus a data plane
-(Parquet, Arrow IPC, raw and gzip payloads over HTTP), with a format selector that picks the representation
-per result. It exposes the same 18 MCP tools, with the same argument schemas, as `../java-server/`
-(checked with `python -m benchmarks.analysis.parity --a <python-port> --b <java-port>` from the repo root).
+The TransForm MCP server: a control plane (small JSON over MCP) plus a data plane (Parquet, Arrow IPC, raw and
+compressed payloads over HTTP on the same origin). For each result it chooses the representation and how the
+result reaches the client: in the reply, in the reply's `_meta`, behind a link, or as a chunk stream.
 
-Restored from the original Python implementation (commit `55de98c`) and changed in three places:
-- duplicate SQL column names are renamed (`name`, `name_1`) instead of failing,
-- mixed-type SQLite columns are cast to strings, and invalid UTF-8 text is replaced,
-- the `describe_and_fetch_result` tool was added (Java had it, Python did not).
-
-It runs on the stock `mcp` package; the vendored SDK fork from the old tree is not needed.
+SQL results are cleaned before they are encoded: duplicate column names are renamed (`name`, `name_1`),
+mixed-type SQLite columns are cast to strings, and invalid UTF-8 text is replaced.
 
 ## Run
 
@@ -27,19 +22,20 @@ MCP endpoint: `http://localhost:8000/mcp/mcp`. The client and sweep scripts are 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BIRD_SQLITE_ROOT` | none | folder holding `dev_databases/<db>/<db>.sqlite` (BIRD and Spider layout) |
-| `PARQUET_COMPRESSION` | `zstd` | Parquet codec (`snappy` was the default before the zstd comparison in REPORT.md) |
+| `BIRD_SQLITE_ROOT` | none | folder holding `dev_databases/<db>/<db>.sqlite` (the layout of BIRD dev) |
+| `PARQUET_COMPRESSION` | `zstd` | Parquet codec; `snappy` is what the workshop system used |
 | `PARQUET_ENCODING_STRATEGY` | `default` | `data_driven` picks per-column encodings (the paper's setting) |
 | `ARROW_IPC_COMPRESSION` | `zstd` | `none`, `lz4` or `zstd`; a reader needs zstd support in its Arrow build (pyarrow has it) |
-| `FORMAT_COST_AWARE` | off | `1` enables the experimental cost-aware unstructured selector (`min_latency` only, needs `FORMAT_LATENCY_NETWORK_MBPS` > 0): sizes are sampled estimates, nothing is compressed to choose, and compute time is scored with transfer time (see `cost_model.py`) |
-| `FORMAT_INLINE_MAX_BYTES` | `0` (off) | experimental: a blob arm whose bytes are at most this many is returned inside the tool result's `_meta` (key `transform/inline`, base64 with a sha256) instead of behind a URL. Measured gain up to about 460 KB on WAN and cellular and none on a LAN (REPORT.md section 17); 65536 is a reasonable value. Hosts that forward `_meta` to the model would put the base64 in context |
+| `FORMAT_COST_AWARE` | off | `1` enables the cost-aware unstructured selector (`min_latency` only, needs `FORMAT_LATENCY_NETWORK_MBPS` > 0): sizes are sampled estimates, nothing is compressed to choose, and compute time is scored with transfer time (see `cost_model.py`). For a table arm it also tries the other registered codecs of the chosen container on a row sample, within a quarter of the default's transfer time |
+| `FORMAT_INLINE_MAX_BYTES` | `0` (off) | the inline rule: a blob arm whose bytes are at most this many is returned inside the tool result's `_meta` (key `transform/inline`, base64 with a sha256) instead of behind a URL; 65536 is a reasonable value. Hosts that forward `_meta` to the model would put the base64 in context |
 | `FORMAT_LEARN_LINK` | off | `1`: with no `FORMAT_LATENCY_NETWORK_MBPS`, use the median throughput of the last ten client-reported downloads of 200 KB or more (`record_format_outcome` with `bytes` and `latency_s`), and with no `FORMAT_LATENCY_RTT_MS` the median reported round trip (`rtt_s`, which `client.mcp_client.measure_rtt` takes from `GET /ping`); one estimate for the whole server |
 | `TRANSFORM_PUBLIC_ORIGIN` | `http://localhost:8000` | Origin written into every URL the server mints; set it to the address clients reach this server at |
-| `FORMAT_LATENCY_RTT_MS` | `0` | with a link speed set, inline only while the extra base64 transfer time is less than this round trip |
+| `FORMAT_LATENCY_RTT_MS` | `0` | round-trip time of the link. The delivery cost model prices each extra request with it; the inline rule inlines only while the extra base64 transfer time is less than this round trip |
+| `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES` | `4096` | the inline cutoff: a result whose JSON or text is at most this many bytes goes into the reply and the other arms are not sized |
 | `FORMAT_TEXT_ARMS` | on | zstd-compressed JSON (`json_zstd_blob`) is a selector candidate for tables in `large_result_auto` and `bird_query_run_inline`, scored with Parquet and Arrow for `min_bytes` and `min_latency`; `0` removes it. Clients decode it with `decode.content_codec` and `decode.uncompressed_bytes` |
-| `FORMAT_HINTS_SAMPLE_ROWS` | `0` (off) | a table with more rows than this is sized for the selector from a sample of this many rows (`size_predictor.py`) instead of encoding every arm in full; only the arm that is fetched is then encoded. `2000` is the measured setting |
+| `FORMAT_HINTS_SAMPLE_ROWS` | `0` (off) | a table with more rows than this is sized for the selector from a sample of this many rows (`size_predictor.py`) instead of encoding every arm in full; only the arm that is fetched is then encoded. `2000` is the setting we measured |
 | `FORMAT_TEXT_ARMS_MAX_JSON_BYTES` | `1000000` | tables whose JSON is larger than this (or at most `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES`, which go inline) are not encoded as compressed JSON |
-| `FORMAT_DELIVERY_COST` | off | `1`: one cost model (`delivery_cost.py`) picks the arm and how it is delivered for a table: JSON inline, a blob in `_meta`, a blob behind a link, or a stream, each priced in round trips, transfer, encode and decode. It replaces the inline cutoff above 4,096 bytes and the `FORMAT_INLINE_MAX_BYTES` rule. Text and other bytes are priced the same way: the text itself in the tool result, or the payload raw, gzip, zstd or brotli in `_meta` or behind a link; with `FORMAT_COST_AWARE=1` the codec sizes come from a sample and compression time is counted. The time targets need a link speed and a round-trip time (configured, or learned with `FORMAT_LEARN_LINK=1`); without them the old rules apply |
+| `FORMAT_DELIVERY_COST` | off | `1`: one cost model (`delivery_cost.py`) picks the arm and how it is delivered for a table: JSON inline, a blob in `_meta`, a blob behind a link, or a stream, each priced in round trips, transfer, encode and decode. It replaces the size comparison above the inline cutoff and the `FORMAT_INLINE_MAX_BYTES` rule; the cutoff itself stays. Text and other bytes are priced the same way: the text itself in the tool result, or the payload raw, gzip, zstd or brotli in `_meta` or behind a link; with `FORMAT_COST_AWARE=1` the codec sizes come from a sample and compression time is counted. The time targets need a link speed and a round-trip time (configured, or learned with `FORMAT_LEARN_LINK=1`); without them the selector's rules apply |
 | `FORMAT_DELIVERY_INLINE_MAX_BYTES` | `1000000` | with `FORMAT_DELIVERY_COST=1`: nothing larger than this is put in a tool result |
 | `FORMAT_DELIVERY_DESCRIPTOR_BYTES` | `500` | with `FORMAT_DELIVERY_COST=1`: the bytes the reply spends describing a delivery, as the cost model prices them |
 | `FORMAT_TRANSPORT_CODEC` | off | compress JSON responses of 500 bytes or more with `Content-Encoding` when the client accepts it (`transport_codec.py`): `zstd`, `br` or `gzip`, or `auto` to choose zstd, brotli, gzip or none for each response of 150 bytes or more by compression time, decompression time and transfer at the link speed (zstd when no link speed is known) |
@@ -49,10 +45,14 @@ MCP endpoint: `http://localhost:8000/mcp/mcp`. The client and sweep scripts are 
 | `SQLITE_QUERY_TIMEOUT_S` | `30` | queries slower than this are interrupted |
 | `TRANSFORM_SCRATCH_DIR` | the source folder | where generated files go (`data/materialized/`, `results/`); the benchmark scripts use `results/scratch/` |
 | `MCP_API_KEY` | unset | when set, every request needs `Authorization: Bearer <key>` |
+| `RESULT_CACHE_MAX_BYTES` | 64 MB | bound on the in-memory payload cache of registered results; the least recently used entries are dropped first |
+| `DISABLE_JSON_CAP`, `MAX_JSON_CELLS_OVERRIDE` | off, unset | the JSON tools refuse results over 5,000,000 cells; `DISABLE_JSON_CAP=1` lifts the cap and `MAX_JSON_CELLS_OVERRIDE` sets another (the table benchmarks lift it) |
+| `FORMAT_HINTS_DB_PATH`, `FORMAT_HINTS_DB_DISABLE` | `results/format_hints.sqlite`, off | SQLite file that keeps the size hints of synthetic table shapes between runs; `FORMAT_HINTS_DB_DISABLE=1` turns it off |
+| `PYINSTRUMENT_PROFILE`, `PYINSTRUMENT_OUT_DIR` | off, `results/profiling/server` | `1` writes a pyinstrument profile of every request to the folder |
 
 ## Unstructured payload arms
 
-Results registered with `POST /materialized-raw` (images, audio, text, any bytes) are served by five arms, and
+Results registered with `POST /materialized-raw` (text or any bytes) are served by five arms, and
 `large_result_auto` picks one from the exact sizes (`describe_result_formats` shows them):
 
 | Arm | Route | Notes |
@@ -69,8 +69,7 @@ uncompressed size. A client decompresses with the codec and the size, for exampl
 `pyarrow.Codec("zstd").decompress(body, decompressed_size=n)`.
 
 Payloads over 1 MB are sampled first: if the first 256 KB barely compresses (PNG, JPEG, Opus, zip), the codec arms are
-left out of the hints and `raw_blob` wins, instead of compressing something that will not shrink. These arms exist only
-in the Python server; the Java server has `text_inline`, `raw_blob` and `gzip_blob` only.
+left out of the hints and `raw_blob` wins, instead of compressing something that will not shrink.
 
 ## Generic results (text and nested JSON)
 
@@ -97,7 +96,7 @@ replaced by `[]`), `rows` and `text_style` (the `json.dumps` arguments that rebu
 
 Measured on recorded tool results (`benchmarks/analysis/generic_arm.py`), the split almost never beats compressing the
 whole result, because the tables are small and their smallest arm is compressed JSON; sending text and JSON over the
-cutoff through the codec arms is where the bytes are saved. Python server only.
+cutoff through the codec arms is where the bytes are saved.
 
 ## Gateway (other MCP servers behind the selector)
 
@@ -130,8 +129,7 @@ tool name are refused at start.
 | `TRANSFORM_GATEWAY_RECORD` | unset | path of a file that gets one JSON line per call: server, tool, arguments, the upstream's result and its time |
 | `TRANSFORM_GATEWAY_SLIM` | off | `1`: a text or JSON part is listed as `{"v": value}` or `{"z": {"k": kind, "c": codec, "n": bytes, "d": base64 or "u": url}}`, in place of the full description of the delivery. Measured with `FORMAT_DELIVERY_DESCRIPTOR_BYTES=100` and `FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES=512` |
 
-Recorded runs of MCPMark, MCP-Atlas and DynamicMCPBench are replayed through it by `benchmarks/gateway/` (REPORT.md,
-section 21). Python server only.
+Recorded runs of MCPMark, MCP-Atlas and DynamicMCPBench are replayed through it by `benchmarks/gateway/`.
 
 ## Arm registry
 
@@ -142,31 +140,20 @@ level, transport, `selectable`). The selector only sees selectable arms; the res
 - Registered but never chosen by the selector: `parquet_{none,gzip,lz4,zstd1,zstd3,zstd9}_blob`,
   `arrow_ipc_{lz4,zstd}_blob`.
 - `GET /data/{handle}` serves any minted handle by the arm it was minted for and adds `X-Payload-Codec` and
-  `X-Content-Digest` (sha256). The old routes (`/blobs`, `/ipc-blobs`, `/streams`, `/raw*`) are unchanged.
-- Descriptors keep their old fields and add `format`, `modality`, `mime_type`, `codec`, `data_url`, and `size` and
-  `digest` when the encoded bytes are already in memory.
-- `tests/golden_arm_bytes.json` holds digests of what every existing arm served before the registry; the tests fail if
+  `X-Content-Digest` (sha256). The per-arm routes (`/blobs`, `/ipc-blobs`, `/streams`, `/raw*`) serve the same bytes.
+- Every descriptor carries `format`, `modality`, `mime_type`, `codec` and `data_url`, and `size` and `digest` when
+  the encoded bytes are already in memory.
+- `tests/golden_arm_bytes.json` holds digests of what the selectable arms serve for a fixed fixture; the tests fail if
   those bytes change.
+
+## Conditional and ranged fetches
+
+The raw, Parquet and Arrow IPC blob routes send an `ETag` (the handle and the byte count, so no hashing per
+response), answer `If-None-Match` with `304`, and accept a single `Range: bytes=a-b` header (`206`).
 
 ## Known limitations
 
 - A query that returns zero rows is rejected ("Empty result"); there is nothing to transport.
 - Gold queries slower than the timeout fail (BIRD dev 518 and 701 take 32 s and 168 s in plain SQLite).
-- One shared bearer key (`MCP_API_KEY`) when set, no result expiry and wide-open CORS.
-
-## Model-aware arms (experimental, Python only)
-
-`large_result_auto` takes an optional `consumer`: `"vision"` returns an image scaled to a vision model's input limits
-(long edge 1568 px and 1568 visual tokens, the Claude standard tier; the original is kept when scaling would not make the
-file smaller), `"asr"` returns 16 kHz mono 16-bit WAV. The arms are `image_fit_blob` and `audio_16k_blob`, registered
-as lossy and never chosen by the selector. They need Pillow (in `requirements.txt`) and `ffmpeg` on the PATH. The extra
-argument exists only in this server, so the tool schema no longer matches the Java server's for `large_result_auto`. The
-provider's own resampler differs from Pillow's, so "the model sees the same thing" is approximate. Measured on the 212
-M3-Bench images and 14 speech clips: `benchmarks/sweeps/model_aware.py`.
-
-## Conditional and ranged fetches
-
-The raw, Parquet and Arrow IPC blob routes send an `ETag` (the handle and the byte count, so no hashing per response), answer `If-None-Match` with `304`, and
-accept a single `Range: bytes=a-b` header (`206`). Measured in REPORT.md section 17: a repeat of an unchanged 4.5 MB
-result takes 0.1 s instead of 0.9 s on WAN; parallel ranges did not make a download faster.
+- One shared bearer key (`MCP_API_KEY`) when set, and no result expiry.
 

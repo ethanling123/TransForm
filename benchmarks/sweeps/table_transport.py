@@ -1,8 +1,8 @@
 """Table results over one link, three ways to send each: JSON records in the reply (the baseline), the same reply with
-Content-Encoding (FORMAT_TRANSPORT_CODEC on the server), and the selector. The results are the queries of a text-to-SQL
-set (BIRD dev by default; Spider with --dev and --sql-field query) or, with --tpcds, slices of TPC-DS catalog_sales.
+Content-Encoding (FORMAT_TRANSPORT_CODEC on the server), and the selector. The results are the gold queries of BIRD dev
+(or any file of the same form given with --dev) or, with --table, slices of a Parquet table.
 
-    .venv/bin/python -m benchmarks.sweeps.table_transport --mode json --http-encoding br --out results/tables/wan_json_http_br.csv
+    .venv/bin/python -m benchmarks.sweeps.table_transport --mode jsononce --http-encoding br --out results/tables/wan_jsononce_http_br.csv
 
 One row per query. `reply_bytes` is the HTTP body of the tool reply as it crossed the wire, `fetched_bytes` what the client
 then downloaded from the data plane, `seconds` the call until the result is decoded (parsed JSON records, or an Arrow
@@ -30,7 +30,6 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from benchmarks.gateway import http_compression
-from benchmarks.sweeps.bird import load_queries
 from client import mcp_client
 
 FIELDS = ("label", "question_id", "db_id", "rep", "n_rows", "reply_bytes", "fetched_bytes", "seconds", "records_s", "chosen", "http")
@@ -51,8 +50,11 @@ async def connect(base_url: str, encoding: str):
 TPCDS_SHAPES = ((10_000, 6), (10_000, 20), (10_000, 34), (100_000, 6), (100_000, 20), (100_000, 34), (500_000, 6))  # at most 5M cells
 
 
-def bird_queries(dev: str, sql_field: str, limit, excluded: set) -> list:
-    queries = [q for q in load_queries(dev, sql_field)[:limit] if str(q["question_id"]) not in excluded]
+def bird_queries(dev: str, limit, excluded: set) -> list:
+    queries = json.loads(Path(dev).read_text())
+    for i, q in enumerate(queries):
+        q.setdefault("question_id", str(i))
+    queries = [q for q in queries[:limit] if str(q["question_id"]) not in excluded]
     for q in queries:
         arguments = {"db_id": q["db_id"], "sql": q["SQL"], "max_rows": 500_000}
         q["json_call"] = ("bird_query_json", arguments)
@@ -61,7 +63,7 @@ def bird_queries(dev: str, sql_field: str, limit, excluded: set) -> list:
     return queries
 
 
-def tpcds_queries(parquet: str, reps: int, limit=None, shapes=TPCDS_SHAPES) -> list:
+def table_queries(parquet: str, reps: int, limit=None, shapes=TPCDS_SHAPES) -> list:
     """The first N rows and K columns of a table (0: all columns), each shape `reps` times after one untimed run (rep 0)."""
     file, groups = pq.ParquetFile(parquet), []
     while sum(g.num_rows for g in groups) < max(n for n, _ in shapes) and len(groups) < file.num_row_groups:
@@ -86,7 +88,7 @@ def release() -> None:
 
 
 async def register(http, base_url: str, query: dict) -> None:
-    """A TPC-DS slice is registered again before every call, so no call finds its result already encoded."""
+    """A table slice is registered again before every call, so no call finds its result already encoded."""
     if "parquet" not in query:
         return
     arguments = {**query["shape"], "result_id": (await mcp_client.register_materialized(http, query["parquet"], base_url=base_url))["result_id"]}
@@ -180,11 +182,11 @@ async def run(queries: list, base_url: str, label: str, mode: str, encoding: str
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dev", default="data/dev_20240627/dev.json")
-    ap.add_argument("--sql-field", default="SQL")
     ap.add_argument("--exclude", default="518,701")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--tpcds", default="", help="catalog_sales as Parquet: send slices of it in place of the queries of --dev")
-    ap.add_argument("--shapes", default="", help="with --tpcds: rows x columns of each slice, as 10000x0,100000x16 (0: all columns)")
+    ap.add_argument("--table", default="", help="a Parquet table: send slices of it in place of the queries of --dev")
+    ap.add_argument("--shapes", default="", help="with --table: rows x columns of each slice, as 10000x0,100000x16 (0: all columns); "
+                                                 "default: the seven TPC-DS shapes")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--url", default="http://localhost:8000")
     ap.add_argument("--mode", default="json", choices=("json", "jsononce", "selector"))
@@ -193,7 +195,7 @@ def main() -> None:
     ap.add_argument("--label", default="tables")
     args = ap.parse_args()
     shapes = tuple(tuple(int(n) for n in shape.split("x")) for shape in args.shapes.split(",")) if args.shapes else TPCDS_SHAPES
-    queries = tpcds_queries(args.tpcds, args.reps, args.limit, shapes) if args.tpcds else bird_queries(args.dev, args.sql_field, args.limit, set(args.exclude.split(",")))
+    queries = table_queries(args.table, args.reps, args.limit, shapes) if args.table else bird_queries(args.dev, args.limit, set(args.exclude.split(",")))
     rows, skipped = asyncio.run(run(queries, args.url, args.label, args.mode, args.http_encoding))
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

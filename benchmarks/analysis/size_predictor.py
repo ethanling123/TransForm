@@ -1,10 +1,10 @@
 """Does a row sample predict each arm's size well enough to choose without encoding every arm?
 
-For each table: encode every arm in full (what the server does today) and predict every arm from a sample
+For each table: encode every arm in full (the server's default) and predict every arm from a sample
 (python-server/size_predictor.py), then compare the sizes, the arm the selector picks from each, the bytes lost when the
-picks differ, and the time each way takes. Tables: BIRD dev results with more rows than the largest sample, slices of
-TPC-DS catalog_sales, and three generated tables. Codecs are the server defaults (Parquet zstd, Arrow IPC zstd) and the
-benchmark setting (Parquet snappy, Arrow IPC uncompressed).
+picks differ, and the time each way takes. Tables: BIRD dev results with more rows than the smallest sample, three
+slices of TPC-DS catalog_sales, and four generated tables. Codecs are the server defaults (Parquet zstd, Arrow IPC zstd)
+and Parquet snappy with Arrow IPC uncompressed.
 
     .venv/bin/python -m benchmarks.analysis.size_predictor --out results/size_predictor/summary.json
 """
@@ -12,7 +12,6 @@ benchmark setting (Parquet snappy, Arrow IPC uncompressed).
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import sqlite3
@@ -154,62 +153,12 @@ def summary_md(rows: list) -> str:
     return "\n".join(lines)
 
 
-def _csv(path: Path) -> list:
-    with open(path, newline="") as fh:
-        return list(csv.DictReader(fh))
-
-
-def sweeps_md(folder: Path) -> str:
-    """BIRD and Spider through the server, sized in full and from a sample (benchmarks/scripts/run_sample_sizing.sh)."""
-    lines = ["| dataset | target | results | over 2,000 rows | different arm chosen | wire MB, sized in full | from a sample | "
-             "total latency (s), sized in full | from a sample | latency of results over 2,000 rows (s), in full | from a sample |",
-             "|---|---|---|---|---|---|---|---|---|---|---|"]
-    for name, title in (("bird", "BIRD dev"), ("spider", "Spider dev")):
-        paths = [folder / f"{name}_selector_{mode}.csv" for mode in ("full", "sample")]
-        if not all(p.exists() for p in paths):
-            continue
-        full, sample = ({(r["question_id"], r["target"]): r for r in _csv(p)} for p in paths)
-        for target in ("min_bytes", "min_latency", "min_time_to_first_rows"):
-            keys = [k for k in full if k[1] == target and k in sample]
-            big = [k for k in keys if int(full[k]["n_rows"]) > 2000]
-            total = lambda d, ks, col: sum(float(d[k][col]) for k in ks)
-            differ = sum(1 for k in keys if full[k]["chosen_format"] != sample[k]["chosen_format"])
-            lines.append(f"| {title} | {target} | {len(keys):,} | {len(big)} | {differ} | {total(full, keys, 'bytes') / 1e6:.3f} | "
-                         f"{total(sample, keys, 'bytes') / 1e6:.3f} | {total(full, keys, 'latency_s'):.1f} | {total(sample, keys, 'latency_s'):.1f} | "
-                         f"{total(full, big, 'latency_s'):.2f} | {total(sample, big, 'latency_s'):.2f} |")
-    return "\n".join(lines)
-
-
-def netem_md(folder: Path) -> str:
-    """Fresh uploads on shaped links, sized in full and from a sample (benchmarks/scripts/run_sample_sizing_netem.sh)."""
-    lines = ["| link | table | upload and register (ms), sized in full | from a sample | selector call and fetch (ms), sized in full | "
-             "from a sample | arm, sized in full | from a sample |", "|---|---|---|---|---|---|---|---|"]
-    ms = lambda r: f"{float(r['seconds']) * 1000:.0f}"
-    for link in ("lan", "wan", "cellular"):
-        paths = [folder / f"sizing_{link}_{mode}.csv" for mode in ("full", "sample")]
-        if not all(p.exists() for p in paths):
-            continue
-        full, sample = ({(r["workload"], r["strategy"]): r for r in _csv(p) if r["workload"].startswith("sizing")} for p in paths)
-        for workload in dict.fromkeys(w for w, _ in full):
-            reg, sel = (workload, "upload and register"), (workload, "selector call + fetch")
-            lines.append(f"| {link} | {workload[7:]} | {ms(full[reg])} | {ms(sample[reg])} | {ms(full[sel])} | {ms(sample[sel])} | "
-                         f"{full[sel]['arm'].replace('_blob', '')} | {sample[sel]['arm'].replace('_blob', '')} |")
-    return "\n".join(lines)
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bird", default="data/dev_20240627")
     ap.add_argument("--tpcds", default="data/tpcds_catalog_sales_sf1.parquet")
     ap.add_argument("--out", default="results/size_predictor/summary.json")
-    ap.add_argument("--runs-only", action="store_true", help="only rebuild the tables of the server and shaped-link runs")
     args = ap.parse_args()
-
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out).with_name("sweeps.md").write_text(sweeps_md(Path(args.out).parent) + "\n")
-    Path(args.out).with_name("netem.md").write_text(netem_md(Path("results/netem_docker")) + "\n")
-    if args.runs_only:
-        return
 
     rows = [measure(name, table) for name, table in other_tables(Path(args.tpcds))]
     rows += [measure(name, table) for name, table in bird_tables(Path(args.bird), min(SAMPLES))]

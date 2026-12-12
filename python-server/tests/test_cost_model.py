@@ -1,4 +1,4 @@
-"""Tests for the experimental cost-aware unstructured selector (FORMAT_COST_AWARE=1).
+"""Tests for the cost-aware unstructured selector (FORMAT_COST_AWARE=1).
 
 Run from python-server/:  .venv/bin/python -m unittest discover -s tests -v
 """

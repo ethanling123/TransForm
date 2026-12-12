@@ -1,6 +1,6 @@
-# BIRD dev between two machines on a shaped link (as compose.yml): the server runs each query and sends the result as
-# JSON, as JSON with Content-Encoding, or through the selector. The BIRD databases come from the volume `bird_data`, which
-# benchmarks/scripts/run_tables_netem.sh fills once from data/dev_20240627. Run by that script.
+# Table results between two machines on a shaped link (as compose.yml): the server runs each query or serves each table
+# slice and sends the result as JSON, as JSON with Content-Encoding, or through the selector. The databases and tables
+# come from the volume `bird_data`, which benchmarks/scripts/run_tables_netem.sh fills once from data/. Run by that script.
 services:
   server:
     image: transform-netem
@@ -10,7 +10,7 @@ services:
       NETEM_RATE_MBIT: ${NETEM_RATE_MBIT:-}
       NETEM_LOSS_PCT: ${NETEM_LOSS_PCT:-}
       TRANSFORM_SCRATCH_DIR: /scratch
-      BIRD_SQLITE_ROOT: ${BIRD_ROOT:-/bird}
+      BIRD_SQLITE_ROOT: /bird
       DISABLE_JSON_CAP: 1
       FORMAT_LATENCY_NETWORK_MBPS: ${NETEM_RATE_MBIT:-0}
       FORMAT_LATENCY_RTT_MS: ${FORMAT_LATENCY_RTT_MS:-}

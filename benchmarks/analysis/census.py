@@ -4,7 +4,7 @@ Tables: the size distribution in bytes and tokens, how results and bytes split a
 the mix of shapes by count and by bytes, what a table of scalars costs as JSON, CSV, Parquet and Arrow IPC, and the largest
 server categories. Errors are flagged by a prefix heuristic and kept in every table.
 
-    .venv/bin/python -m benchmarks.analysis.census --csv results/census/toucan_sample.csv --out results/census/toucan_sample.md
+    .venv/bin/python -m benchmarks.analysis.census --csv results/census/toucan_full.csv --out results/census/toucan_full.md
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 INLINE_CUTOFF = 4096
-MIN_CARRIED_CHARS = 16  # as in benchmarks/sweeps/census.py
 QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90, 0.99, 1.0)
 
 
@@ -28,36 +27,13 @@ def share(part: float, whole: float) -> str:
     return f"{part / whole:.1%}" if whole else "n/a"
 
 
-def flows(rows: list, total: int) -> list:
-    """Lines on data carried between calls, redundancy across a run's results, and results that look cut short."""
-    runs = defaultdict(list)
-    for r in rows:
-        runs[r["uuid"]].append(r)
-    multi = [group for group in runs.values() if group[0]["n_servers"] >= 2]
-    after_other = [r for r in rows if r["prior_other_bytes"]]
-    crossed = [r["carried_other_bytes"] for r in after_other if r["carried_other_bytes"]]
-    within = [r["carried_same_bytes"] for r in rows if r["carried_same_bytes"]]
-    lines = [f"Runs that used two or more servers: {share(len(multi), len(runs))} of runs. Of the {len(after_other):,} calls made after "
-             f"another server had returned something, {share(len(crossed), len(after_other))} carried a string of {MIN_CARRIED_CHARS}+ characters from it verbatim"
-             + (f": median {quantile(crossed, 0.5):,} bytes, p90 {quantile(crossed, 0.9):,}, max {max(crossed):,}; "
-                f"{share(sum(1 for c in crossed if c >= 1024), len(after_other))} carried 1 KB or more." if crossed else "."),
-             f"Carried from the same server's earlier result: {share(len(within), len(rows))} of calls"
-             + (f", median {quantile(within, 0.5):,} bytes, max {max(within):,}." if within else ".")]
-
-    later = [r for r in rows if r["call_index"] >= 2 and r["bytes"]]
-    if later:
-        alone = sum(r["zstd_bytes"] for r in later)
-        lines += ["", f"Second and later results of a run ({len(later):,}): {share(sum(r['repeat'] for r in later), len(later))} repeat an earlier result exactly. "
-                  f"Compressed with the run's earlier results as context they take {share(sum(r['zstd_ctx_bytes'] for r in later), alone)} "
-                  f"of their bytes compressed alone ({alone:,} bytes)."]
-
+def cut_short(rows: list) -> str:
     large = [r for r in rows if r["bytes"] > 10_000]
     common = Counter(r["bytes"] for r in large).most_common(3)
-    lines += ["", f"Signs of cut-off results: {share(sum(r['json_broken'] for r in rows), len(rows))} start like JSON but do not parse and "
-              f"{share(sum(r['ends_cut'] for r in rows), len(rows))} end with an ellipsis or 'truncated'; among the {len(large):,} results over 10 KB, "
-              f"{share(sum(r['json_broken'] for r in large), len(large))} and {share(sum(r['ends_cut'] for r in large), len(large))}. "
-              f"Most common sizes over 10 KB: {', '.join(f'{size:,} bytes ({count}x)' for size, count in common) or 'none'}."]
-    return lines
+    return (f"Signs of cut-off results: {share(sum(r['json_broken'] for r in rows), len(rows))} start like JSON but do not parse and "
+            f"{share(sum(r['ends_cut'] for r in rows), len(rows))} end with an ellipsis or 'truncated'; among the {len(large):,} results over 10 KB, "
+            f"{share(sum(r['json_broken'] for r in large), len(large))} and {share(sum(r['ends_cut'] for r in large), len(large))}. "
+            f"Most common sizes over 10 KB: {', '.join(f'{size:,} bytes ({count}x)' for size, count in common) or 'none'}.")
 
 
 def summarize(rows: list) -> str:
@@ -99,8 +75,7 @@ def summarize(rows: list) -> str:
                             ("Arrow IPC zstd", sum(r["ipc_bytes"] for r in tables)), ("selector (JSON at or under the cutoff, else smallest)", best)):
             lines.append(f"| {name} | {value:,} | {share(value, json_total)} |")
 
-    if any(r["n_servers"] for r in rows):
-        lines += ["", *flows(rows, total)]
+    lines += ["", cut_short(rows)]
 
     by_category = Counter()
     bytes_by_category = Counter()
@@ -115,13 +90,11 @@ def summarize(rows: list) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--csv", default="results/census/toucan_sample.csv")
-    ap.add_argument("--out", default="results/census/toucan_sample.md")
+    ap.add_argument("--csv", default="results/census/toucan_full.csv")
+    ap.add_argument("--out", default="results/census/toucan_full.md")
     args = ap.parse_args()
 
-    numeric = ("bytes", "tokens", "zstd_bytes", "rows", "cols", "csv_bytes", "parquet_bytes", "ipc_bytes", "is_error", "json_broken",
-               "ends_cut", "n_servers", "call_index", "repeat", "zstd_ctx_bytes", "args_bytes", "prior_other_bytes",
-               "carried_other_bytes", "carried_same_bytes")
+    numeric = ("bytes", "tokens", "zstd_bytes", "rows", "cols", "csv_bytes", "parquet_bytes", "ipc_bytes", "is_error", "json_broken", "ends_cut")
     with open(args.csv, newline="") as fh:
         rows = [{**r, **{k: int(r[k]) if r.get(k) else 0 for k in numeric}} for r in csv.DictReader(fh)]
     if not rows:

@@ -8,9 +8,7 @@ biases the sample against the largest results.
 
 Per result: server, category and tool, bytes, tokens (tiktoken o200k_base, a proxy for any model's tokenizer), zstd bytes, a
 shape (see `classify`) and, for results that are a table of scalars, the same rows as CSV, Parquet and Arrow IPC with the
-server's encoders. Three more questions are measured per run: how much of an earlier result the agent passed verbatim into a
-later call, to the same or to another server (`carried`); how much smaller a result compresses with the run's earlier results
-as context (`zstd_ctx_bytes`) and whether it repeats one exactly; and whether it looks cut short (`json_broken`, `ends_cut`).
+server's encoders, and whether the result looks cut short (`json_broken`, `ends_cut`).
 
     .venv/bin/python -m benchmarks.sweeps.census --requests 200 --rows-per-request 10 --out results/census/toucan_sample.csv
 
@@ -49,11 +47,9 @@ API = "https://datasets-server.huggingface.co/rows"
 ENCODER = tiktoken.get_encoding("o200k_base")
 ZSTD = pa.Codec("zstd", compression_level=3)
 FIELDS = ["config", "offset", "uuid", "subset", "server", "category", "tool", "bytes", "tokens", "zstd_bytes", "shape", "rows",
-          "cols", "csv_bytes", "parquet_bytes", "ipc_bytes", "is_error", "json_broken", "ends_cut", "n_servers", "call_index",
-          "repeat", "zstd_ctx_bytes", "args_bytes", "prior_other_bytes", "carried_other_bytes", "carried_same_bytes"]
+          "cols", "csv_bytes", "parquet_bytes", "ipc_bytes", "is_error", "json_broken", "ends_cut", "n_servers", "call_index"]
 ERROR_STARTS = ("error", "mcp error", "failed", "an error", "exception", "traceback")
 CUT_ENDINGS = ("...", "…", "truncated]", "truncated)", "truncated")
-MIN_CARRIED_CHARS = 16  # shorter argument strings match earlier results by chance
 
 
 def table_sizes(records: list) -> dict:
@@ -97,65 +93,15 @@ def server_of(tool_call: str, servers: list) -> tuple:
     return best
 
 
-def strings_in(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from strings_in(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from strings_in(item)
-
-
-def carried(arguments: str, server: str, earlier: list) -> tuple:
-    """Bytes of a call's argument strings that appear verbatim in an earlier result: (from another server, from this server).
-
-    A lower bound on data the agent moved from a result into a call: values it rewrote or summarized are not counted.
-    """
-    try:
-        parsed = json.loads(arguments)
-    except ValueError:
-        return 0, 0
-    other = same = 0
-    for value in strings_in(parsed):
-        if len(value) < MIN_CARRIED_CHARS:
-            continue
-        forms = (value, json.dumps(value, ensure_ascii=False)[1:-1])
-        if any(form in text for source, text in earlier if source != server for form in forms):
-            other += len(value.encode())
-        elif any(form in text for source, text in earlier if source == server for form in forms):
-            same += len(value.encode())
-    return other, same
-
-
 def results_in(row: dict):
-    """One measurement per tool result of a run, in order, with what its call carried over from earlier results."""
+    """One measurement per tool result of a run, in order."""
     servers = (json.loads(row["metadata"]) if row.get("metadata") else {}).get("mcp_servers") or []
-    earlier, pending, rows, context = [], [], [], b""
+    rows = []
     for message in json.loads(row["messages"]):
-        call = message.get("function_call")
-        if message.get("role") == "assistant" and call:
-            server = server_of(call.get("name") or "", servers)[0]
-            arguments = call.get("arguments") or ""
-            arguments = arguments if isinstance(arguments, str) else json.dumps(arguments)
-            pending.append({"name": call.get("name"), "args_bytes": len(arguments.encode()),
-                            "prior_other_bytes": sum(len(text.encode()) for source, text in earlier if source != server),
-                            **dict(zip(("carried_other_bytes", "carried_same_bytes"), carried(arguments, server, earlier)))})
-        elif message.get("role") == "function":
-            name, text = message.get("name") or "", message.get("content") or ""
-            server, category, tool = server_of(name, servers)
-            call_info = next((p for p in pending if p["name"] == name), {})
-            if call_info:
-                pending.remove(call_info)
-            raw = text.encode()
-            base = len(ZSTD.compress(context, asbytes=True)) if context else 0
+        if message.get("role") == "function":
+            server, category, tool = server_of(message.get("name") or "", servers)
             rows.append({"uuid": row["uuid"], "subset": row.get("subset_name", ""), "server": server, "category": category, "tool": tool,
-                         "call_index": len(earlier) + 1, "repeat": int(any(text == seen for _, seen in earlier)),
-                         "zstd_ctx_bytes": len(ZSTD.compress(context + raw, asbytes=True)) - base if raw else 0,
-                         **{k: v for k, v in call_info.items() if k != "name"}, **measure(text)})
-            earlier.append((server, text))
-            context += raw
+                         "call_index": len(rows) + 1, **measure(message.get("content") or "")})
     for result in rows:
         yield {**result, "n_servers": len({r["server"] for r in rows})}
 

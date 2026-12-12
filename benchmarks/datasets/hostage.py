@@ -1,7 +1,16 @@
-"""Prepare the three tables of "Don't Hold My Data Hostage" (VLDB 2017) as Parquet.
+"""Prepare the three tables of "Don't Hold My Data Hostage" (Raasveldt and Mühleisen, VLDB 2017) as Parquet under
+data/hostage/.
 
-lineitem is generated with DuckDB's tpch extension; ACS and On-Time are converted
-from CSV files that were downloaded beforehand (see data/hostage/SOURCES.md).
+    lineitem   TPC-H at scale factor 1, generated with DuckDB's tpch extension. No download.
+    acs        ACS PUMS persons, 2023 one-year file (US Census Bureau, public domain):
+               https://www2.census.gov/programs-surveys/acs/data/pums/2023/1-Year/csv_pus.zip (597 MB), which holds
+               psam_pusa.csv and psam_pusb.csv, read in that order.
+    ontime     Airline On-Time, January to March 2022: the ClickHouse public mirror of the BTS "Reporting Carrier
+               On-Time Performance" table,
+               https://clickhouse-public-datasets.s3.amazonaws.com/ontime/csv_by_year/2022.csv.gz (101 MB).
+
+The copies differ from the paper's. ACS there is 9.1M rows of 274 columns; this file is 3.4M rows of 287 columns. On-Time
+there is 10M rows; the mirror exports numeric columns as non-nullable, so a missing number is 0 and there are no floats.
 
     python -I benchmarks/datasets/hostage.py lineitem
     python -I benchmarks/datasets/hostage.py acs data/hostage/raw_acs/psam_pusa.csv data/hostage/raw_acs/psam_pusb.csv

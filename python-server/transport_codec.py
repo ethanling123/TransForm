@@ -1,4 +1,4 @@
-"""Content-Encoding for MCP responses, chosen per response by cost (experimental, off unless FORMAT_TRANSPORT_CODEC is set).
+"""Content-Encoding for MCP responses, chosen per response by cost (off unless FORMAT_TRANSPORT_CODEC is set).
 
 A tool result that stays in the reply can still be compressed where HTTP allows it: the response body, marked with
 Content-Encoding, with no descriptor and no second request. FORMAT_TRANSPORT_CODEC=zstd, br or gzip compresses every

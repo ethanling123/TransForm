@@ -1,9 +1,8 @@
-"""Digests of what every existing arm serves for a fixed fixture.
+"""Digests of what the selectable arms serve for a fixed fixture.
 
-The golden file was written before the arm registry existed (python tests/golden_arm_bytes.py --write regenerates it).
-Parquet and Arrow bytes depend on the pyarrow version; regenerate only after checking that a difference is the library.
-The codecs are pinned to the server's earlier defaults (snappy, uncompressed Arrow) so changing the defaults does not
-change what the fixture serves.
+`python tests/golden_arm_bytes.py --write` regenerates the golden file. Parquet and Arrow bytes depend on the
+pyarrow version; regenerate only after checking that a difference is the library. The codecs are pinned to snappy
+and uncompressed Arrow, so changing the server's defaults does not change what the fixture serves.
 """
 
 from __future__ import annotations

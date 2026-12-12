@@ -1,23 +1,11 @@
-# --- Python server / vendored SDK (not in repo) ---
-python-sdk/
-server_app.py
-server/
-format_selector.py
-codec_selector.py
-format_mab.py
-hint_reference_table.py
-Dockerfile
-docker-compose.yml
-environment.yml
-
-# --- OS / editor ---
+# OS and editors
 .DS_Store
 .idea/
 .vscode/
 .cursor/
 *.swp
 
-# --- Python ---
+# Python
 .venv/
 __pycache__/
 *.pyc
@@ -26,7 +14,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# --- Java ---
+# Java builds
 **/target/
 java-server/bin/
 java-server/results/
@@ -36,40 +24,19 @@ java-server/results/
 .project
 .settings/
 
-# --- Datasets / large local inputs ---
-data/
-dev.zip
-*.zip
-*.parquet
-
-# --- Benchmarks, plots, profiling (not part of artifact) ---
-results/
-bench*.py
-plot_*.py
-summarize_*.py
-profile_*.py
-run_workflow.py
-verify_smoke.py
-!benchmarks/paper_harness/*.py
-
-# --- Docs / drafts / alternate paper trees ---
-OverleafProject/
-papers/
-docs/*
-!docs/superpowers/
-scripts/
-*.md
-!README.md
-!SECURITY_DESIGN.md
-!docs/superpowers/**/*.md
-
-# --- Vendored SDK noise (runtime needs src + build metadata only) ---
+# Parts of the vendored Java SDK that the build does not need
 java-sdk/conformance-tests/
 java-sdk/mcp-test/
 java-sdk/docs/
 java-sdk/.github/
 
-# --- LaTeX build artifacts (novas-workshop/) ---
+# Data and measurements (see DATA.md)
+data/
+results/
+*.zip
+*.parquet
+
+# LaTeX build output
 novas-workshop/*.aux
 novas-workshop/*.bbl
 novas-workshop/*.blg
@@ -79,22 +46,11 @@ novas-workshop/*.log
 novas-workshop/*.out
 novas-workshop/*.pdf
 novas-workshop/*.synctex.gz
+novas-workshop/comment.cut
 
-# --- Report and paper draft, kept local ---
+# Kept local
+docs/
 REPORT.md
 benchmarks/analysis/report.py
 novas-workshop/full_draft.tex
 novas-workshop/ref_full_draft.bib
-
-# --- Generated runtime state ---
-results/format_mab_state.json
-results/format_selection_history.jsonl
-results/format_hints.sqlite*
-
-# --- Restored Python server and results report are part of the repo ---
-!python-server/*.py
-!python-server/*.md
-!python-server/tests/
-!benchmarks/scripts/
-!benchmarks/netem_docker/Dockerfile
-!benchmarks/netem_docker/protocols/Dockerfile

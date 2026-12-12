@@ -156,7 +156,7 @@ def through_selector(result: types.CallToolResult) -> types.CallToolResult:
         gateway["structured"] = _delivered(structured) if structured_bytes > cutoff else {"value": structured}
     if result.meta:
         gateway["meta"] = result.meta
-    summary = f"{len(result.content)} content block(s),{sum(sizes) + structured_bytes} bytes, through the TransForm gateway."
+    summary = f"{len(result.content)} content block(s), {sum(sizes) + structured_bytes} bytes, through the TransForm gateway."
     return types.CallToolResult(content=[types.TextContent(type="text", text=summary)], structured_content={"gateway": gateway})
 
 

@@ -62,64 +62,11 @@ def table_md(result: dict) -> str:
     return "\n".join(lines)
 
 
-def _rows(path: Path) -> list:
-    with open(path, newline="") as fh:
-        return list(csv.DictReader(fh))
-
-
-def datasets_md(folder: Path) -> str:
-    """BIRD and Spider through the selector with the arm off and on (benchmarks/scripts/run_text_arm.sh)."""
-    lines = ["| dataset | target | wire MB, arm off | arm on | change | total latency (s), arm off | arm on | compressed JSON chosen |",
-             "|---|---|---|---|---|---|---|---|"]
-    for name, title in (("bird", "BIRD dev"), ("spider", "Spider dev")):
-        off_path, on_path = folder / f"{name}_selector_off.csv", folder / f"{name}_selector_on.csv"
-        if not (off_path.exists() and on_path.exists()):
-            continue
-        off = {(r["question_id"], r["target"]): r for r in _rows(off_path)}
-        on = {(r["question_id"], r["target"]): r for r in _rows(on_path)}
-        for target in ("min_bytes", "min_latency"):
-            keys = [k for k in off if k[1] == target and k in on]
-            b0, b1 = (sum(float(d[k]["bytes"]) for k in keys) for d in (off, on))
-            t0, t1 = (sum(float(d[k]["latency_s"]) for k in keys) for d in (off, on))
-            picked = sum(1 for k in keys if on[k]["chosen_format"] == "json_zstd_blob")
-            lines.append(f"| {title} | {target} | {b0 / 1e6:.2f} | {b1 / 1e6:.2f} | {(b1 - b0) / b0:+.1%} | {t0:.1f} | {t1:.1f} | "
-                         f"{picked:,} of {len(keys):,} |")
-    return "\n".join(lines)
-
-
-NETEM_ARMS = (("json", "JSON inline"), ("parquet_blob", "Parquet"), ("arrow_ipc_blob", "Arrow IPC"), ("json_zstd_blob", "compressed JSON"))
-
-
-def netem_md(folder: Path) -> str:
-    """Each arm and the selector on shaped links, tables of 100 to 6,400 rows (benchmarks/scripts/run_text_arm_netem.sh)."""
-    ms = lambda r: f"{float(r['seconds']) * 1000:.0f}"
-    sizes, timing = {}, [["link", "rows", *(title for _, title in NETEM_ARMS), "selector min_bytes", "selector min_latency"]]
-    for link in ("lan", "wan", "cellular"):
-        path = folder / f"text_arm_{link}.csv"
-        if not path.exists():
-            continue
-        by = {(r["workload"], r["strategy"]): r for r in _rows(path) if r["workload"].startswith("text arm")}
-        for workload in dict.fromkeys(w for w, _ in by):
-            rows = workload.split()[2]
-            sizes[rows] = [f"{int(by[(workload, arm)]['wire_bytes']):,}" for arm, _ in NETEM_ARMS]
-            pick = lambda s: f"{ms(by[(workload, s)])} ({by[(workload, s)]['arm'].replace('_blob', '')})"
-            timing.append([link, rows, *(ms(by[(workload, arm)]) for arm, _ in NETEM_ARMS), pick("selector min_bytes"), pick("selector min_latency")])
-    table = lambda rows: "\n".join(["| " + " | ".join(rows[0]) + " |", "|" + "---|" * len(rows[0]),
-                                    *("| " + " | ".join(r) + " |" for r in rows[1:])])
-    size_rows = [["rows", *(f"{title} (bytes)" for _, title in NETEM_ARMS)], *([rows, *v] for rows, v in sizes.items())]
-    return ("Bytes on the wire:\n\n" + table(size_rows) + "\n\nMedian time for the tool call, the fetch and the decode (ms); "
-            "selector cells give the arm it chose:\n\n" + table(timing))
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", default="results/census/toucan_full.csv")
     ap.add_argument("--out", default="results/census/text_arm.json")
     args = ap.parse_args()
-
-    Path("results/text_arm").mkdir(parents=True, exist_ok=True)
-    Path("results/text_arm/datasets.md").write_text(datasets_md(Path("results/text_arm")) + "\n")
-    Path("results/text_arm/netem.md").write_text(netem_md(Path("results/netem_docker")) + "\n")
 
     tables = load(args.csv)
     result = {"all": summarize(tables),

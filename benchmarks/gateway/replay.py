@@ -25,7 +25,7 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from benchmarks.gateway import http_compression, learn_link
+from benchmarks.gateway import http_compression
 from client import mcp_client
 
 FIELDS = ("label", "index", "server", "tool", "result_bytes", "reply_bytes", "fetched_bytes", "fetches", "seconds", "same", "arms", "http")
@@ -77,11 +77,9 @@ async def _connect(url: str, encoding: str):
             yield session, http, transport
 
 
-async def replay(calls: list, url: str, label: str, reps: int, encoding: str = "", learn: bool = False) -> list:
+async def replay(calls: list, url: str, label: str, reps: int, encoding: str = "") -> list:
     rows = []
     async with _connect(url, encoding) as (session, http, transport):
-        if learn:
-            print(f"{label}: link as the server learned it: {await learn_link.teach(url, http)}")
         fetched = []
 
         async def count(response):
@@ -121,13 +119,11 @@ def main() -> None:
     ap.add_argument("--http-encoding", default="", choices=("", *http_compression.CODECS, http_compression.AUTO),
                     help="ask for this Content-Encoding on the MCP responses (auto: whichever the server chooses) and count "
                          "them as they crossed the wire")
-    ap.add_argument("--learn-link", action="store_true",
-                    help="report round-trip times and probe downloads to the server first (benchmarks/gateway/learn_link.py)")
     args = ap.parse_args()
     with open(args.recording) as fh:
         calls = list(enumerate(json.loads(line) for line in fh))
     calls = [(i, c) for i, c in calls if len(json.dumps(c["result"])) >= args.min_bytes]
-    rows = asyncio.run(replay(calls, args.url, args.label, args.reps, args.http_encoding, args.learn_link))
+    rows = asyncio.run(replay(calls, args.url, args.label, args.reps, args.http_encoding))
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", newline="") as fh:

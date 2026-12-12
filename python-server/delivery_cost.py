@@ -1,6 +1,6 @@
-"""One cost model for how a result reaches the client (experimental, off unless FORMAT_DELIVERY_COST=1).
+"""One cost model for how a result reaches the client (off unless FORMAT_DELIVERY_COST=1).
 
-The selector used to decide in three places: a fixed byte cutoff below which a table goes inline as JSON, a comparison of
+The selector's rules decide in three places: a fixed byte cutoff below which a table goes inline as JSON, a comparison of
 blob sizes (or transfer plus decode times) above it, and a separate rule for putting a chosen blob in the tool result's
 `_meta`. Here every way of delivering the table is one option with the same three numbers, and the target picks the least:
 
@@ -13,7 +13,7 @@ blob sizes (or transfer plus decode times) above it, and a separate rule for put
 min_latency takes the least time to the whole table, min_time_to_first_rows the least time to the first rows, and
 min_bytes the fewest bytes on the wire, where a link pays for its descriptor and request. Round-trip time and link speed
 come from the configuration or from what clients reported (link_estimator); without both, the time targets fall back to the
-old rules.
+selector's rules.
 
 Text and other bytes (`text_options`) are priced the same way: the text itself in the tool result, or the payload raw,
 gzip, zstd or brotli in `_meta` or behind a link.
@@ -46,7 +46,7 @@ INLINE_META_NS_PER_BYTE = 1.0
 INLINE_TEXT_NS_PER_BYTE = 1.2
 TEXT_INLINE_OVERHEAD_BYTES = 250  # the structured content around an inline text
 TEXT_ARMS = (("raw_blob", "raw_bytes"), ("zstd_blob", "zstd_bytes"), ("gzip_blob", "gzip_bytes"), ("brotli_blob", "brotli_bytes"))
-BLOBS =(("json_zstd_blob", "json_zstd_bytes"), ("parquet_blob", "parquet_bytes"), ("arrow_ipc_blob", "arrow_ipc_bytes"))
+BLOBS = (("json_zstd_blob", "json_zstd_bytes"), ("parquet_blob", "parquet_bytes"), ("arrow_ipc_blob", "arrow_ipc_bytes"))
 STREAMS = (("parquet_stream", "parquet_stream_first_chunk_bytes", "parquet_bytes", "parquet_blob"),
            ("arrow_ipc_stream", "arrow_ipc_stream_first_chunk_bytes", "arrow_ipc_bytes", "arrow_ipc_blob"))
 RANK = {"inline": 0, "inline_meta": 1, "link": 2, "stream": 3}
@@ -175,7 +175,7 @@ def text_options(hints: Dict[str, Any], mbps: float, rtt_s: float) -> List[Optio
 
 
 def choose(target: OptimizationTarget, hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -> Optional[Option]:
-    """The cheapest option for the target, or None when a time target has no link to price (the caller keeps the old rules).
+    """The cheapest option for the target, or None when a time target has no link to price (the caller keeps the selector's rules).
     Hints with `raw_bytes` describe text or bytes (`text_options`); any others describe a table (`options`)."""
     if target != OptimizationTarget.MIN_BYTES and not (mbps > 0 and rtt_s > 0):
         return None

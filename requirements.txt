@@ -1,6 +1,9 @@
+# The benchmark client and the analysis scripts. The server has its own environment (python-server/requirements.txt):
+# it runs on version 2 of the MCP library, the client on version 1.
 mcp==1.30.0
 httpx
-google-auth
 pyarrow
-Pillow==12.3.0
+numpy
+pandas
 duckdb
+tiktoken

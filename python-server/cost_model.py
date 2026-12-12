@@ -1,6 +1,6 @@
-"""Compute-time model for the cost-aware unstructured selector (experimental, off unless FORMAT_COST_AWARE=1).
+"""Compute-time model for the cost-aware unstructured selector (off unless FORMAT_COST_AWARE=1).
 
-The legacy selector counts only bytes, and learns the byte counts by compressing the whole payload with every codec.
+Without it the selector counts only bytes, and learns the byte counts by compressing the whole payload with every codec.
 This module lets the server decide with less work:
 
 1. Break-even: if sending the payload with zero bytes left would still save less transfer time than the cheapest

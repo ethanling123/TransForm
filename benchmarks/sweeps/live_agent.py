@@ -2,11 +2,11 @@
 selector; the model is shown the first rows. The calls the model made are written in the layout of BIRD's dev.json, so
 benchmarks/scripts/run_tables_netem.sh (DATASET=live) can send the same results over shaped links in every setting.
 
-    .venv/bin/python -m benchmarks.sweeps.live_agent --limit 150 --out results/live
+    VERTEX_API_KEY=... .venv/bin/python -m benchmarks.sweeps.live_agent --model gemini-2.5-flash --limit 1534 --out results/live
 
-The model is reached over the OpenAI chat API: Ollama by default, or any endpoint given with --llm-url, with the key
-read from the variable named by --key-env; a --model whose name starts with gemini goes to Vertex AI in express mode
-with the key in VERTEX_API_KEY. --max-tokens stops the run before the next question once that many tokens
+A --model whose name starts with gemini goes to Vertex AI in express mode with the key in VERTEX_API_KEY. Any other
+model is reached over the OpenAI chat API: Ollama by default, or the endpoint given with --llm-url, with the key read
+from the variable named by --key-env. --max-tokens stops the run before the next question once that many tokens
 (prompt and completion, as the endpoint reports them) have been used.
 
     turns.csv   one row per call to the model: seconds, tokens, and the tool call that followed with its delivery

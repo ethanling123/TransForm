@@ -2,8 +2,6 @@
 AdaEdge-inspired format selection: choose JSON vs Parquet vs Arrow IPC (blob/stream)
 using optimization target and data features (not just cell count).
 
-See format_selection_inspired_by_adaedge.md and IMPLEMENTATION_PLAN_format_selection.md.
-
 Environment (optional ACE-style latency for *min_latency* and TTFR stream pick):
 
 - FORMAT_SELECT_TARGET — min_bytes | min_latency | min_time_to_first_rows (default min_latency).
@@ -68,9 +66,8 @@ CELLS_MEDIUM = 300_000
 CELLS_LARGE = 2_000_000
 ROWS_STREAM_FAVOR = 50_000  # Above this, stream is better for time-to-first-rows
 
-# Fix 4: when JSON bytes are at or below this threshold, JSON is the obvious
-# winner under MIN_LATENCY / MIN_BYTES; the selector returns "json"
-# without comparing parquet/IPC. Override via env.
+# The inline cutoff: a result whose JSON is at or below this many bytes goes into the reply under MIN_LATENCY
+# and MIN_BYTES without a look at the Parquet and Arrow sizes. FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES overrides it.
 JSON_OBVIOUS_WINNER_BYTES_DEFAULT = 4096
 
 
@@ -82,21 +79,6 @@ def _json_obvious_winner_bytes() -> int:
         except ValueError:
             pass
     return JSON_OBVIOUS_WINNER_BYTES_DEFAULT
-
-
-def recommend_format_legacy(n_rows: int, n_cols: int) -> FormatName:
-    """
-    Legacy cell-count-only heuristic (kept for fallback and comparison).
-    """
-    total_cells = n_rows * n_cols
-    if total_cells <= CELLS_SMALL:
-        return "json"
-    elif total_cells <= CELLS_MEDIUM:
-        return "parquet_blob"
-    elif total_cells <= CELLS_LARGE:
-        return "parquet_blob"
-    else:
-        return "parquet_stream"
 
 
 def select_format(context: SelectionContext) -> FormatName:
@@ -228,8 +210,7 @@ def _min_blob_format_latency(
     json_zstd_bytes: Optional[int] = None,
 ) -> FormatName:
     """
-    Minimize ACE-style score when FORMAT_LATENCY_NETWORK_MBPS > 0; else same as _min_blob_format.
-    When MBPS == 0 but decode defaults matter, use bytes-only (backward compatible).
+    Minimize ACE-style score when FORMAT_LATENCY_NETWORK_MBPS > 0; with no link speed, the smallest blob.
     """
     mbps = _get_network_mbps()
     if mbps <= 0.0:
@@ -325,10 +306,8 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
     target = context.target
     cells = n_rows * context.n_cols
 
-    # Fix 4: JSON-obvious-winner short-circuit. For tiny payloads (the common
-    # BIRD case) JSON is unambiguously the best choice; we skip looking at
-    # parquet/IPC sizes entirely. MIN_TIME_TO_FIRST_ROWS still falls through
-    # so streaming preference can override.
+    # Under the inline cutoff (most BIRD results) JSON goes into the reply and the other sizes are not looked at.
+    # MIN_TIME_TO_FIRST_ROWS is left out so that a streaming preference can still apply.
     if (
         target in (OptimizationTarget.MIN_LATENCY, OptimizationTarget.MIN_BYTES)
         and json_bytes <= _json_obvious_winner_bytes()

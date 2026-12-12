@@ -1,46 +1,67 @@
-# TransForm: Dynamic Format Selection for MCP Tool Outputs
+# TransForm: choosing how MCP tool results travel
 
-Research artifact for the NOVAS workshop paper: a control/data-plane split for MCP tabular tool results with dynamic format selection (JSON, Parquet, Arrow IPC).
+Code and benchmarks for TransForm, an MCP server that decides for each tool result how it reaches the client: as JSON in the reply, or as compressed JSON, Parquet or Arrow IPC carried in the reply's `_meta`, behind an HTTP link, or as a chunk stream. The decision is made per result and for the link at hand by one delivery cost model. The repository also holds the gateway that applies the same selection to the results of unmodified MCP servers, and the scripts behind every table and figure of the paper.
 
-Artifact: https://github.com/shashank524/TransForm
+Repository: https://github.com/ethanling123/TransForm
 
 ## Layout
 
-| Path | Description |
-|------|-------------|
-| `novas-workshop/` | Workshop paper (`main.tex`, `ref.bib`, figures) |
-| `python-server/` | Python MCP server (restored from the original implementation; see its README) |
-| `java-server/` | Java (Spring Boot) MCP server with fused format selection |
-| `java-sdk/` | Vendored [MCP Java SDK](https://github.com/modelcontextprotocol/java-sdk) |
-| `client/` | Python MCP client library (`mcp_client.py`, `llm_client.py`) |
-| `benchmarks/` | Benchmark sweeps, network emulation, analysis, report builder and run scripts (see its README) |
-| `REPORT.md` | Results and benchmark checks for the Python server (BIRD, Spider, TPC-DS, network profiles). The report and its builder (`benchmarks/analysis/report.py`) are kept locally and are not in this repository; the READMEs cite its sections |
+| Path | Contents |
+|---|---|
+| `python-server/` | The MCP server, the gateway and their tests. Its README lists the tools, the HTTP routes and every environment variable |
+| `client/` | Python client that speaks the control plane and fetches from the data plane |
+| `benchmarks/` | Workload drivers, the emulated-link setup, the analysis scripts and the run scripts. Its README gives the commands for each experiment |
+| `DATA.md` | Where each dataset comes from and where the scripts expect it |
+| `novas-workshop/` | Source of the earlier workshop paper that this work extends |
+| `java-server/`, `java-sdk/`, `pom.xml` | The Java server of the workshop paper and the MCP Java SDK it builds on. Nothing in this paper's experiments uses them |
 
-## Java server
+## Setup
 
-```bash
-mvn -f pom.xml package -DskipTests -pl java-server -am
-java --add-opens=java.base/java.nio=ALL-UNNAMED \
-  -jar java-server/target/multimodal-mcp-0.1.0-SNAPSHOT.jar
-```
-
-MCP endpoint: `http://localhost:8000/mcp/mcp`
-
-Optional BIRD SQLite: set `BIRD_SQLITE_ROOT` to the dev database directory.
-
-## Python client
+The server and the client use different versions of the `mcp` package, so each has its own environment.
 
 ```bash
-pip install -r requirements.txt
-export MCP_URL=http://localhost:8000/mcp/mcp
-export SERVER_URL=http://localhost:8000
-python -m client.mcp_client
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
-
-## Paper
 
 ```bash
-cd novas-workshop && latexmk -pdf main.tex
+python3 -m venv python-server/.venv && python-server/.venv/bin/pip install -r python-server/requirements.txt
 ```
 
-Figures are in `novas-workshop/figures/`. Regenerate selection diagrams with `figures/render_selection_figures.sh` (requires [mermaid-cli](https://github.com/mermaid-js/mermaid-cli)).
+The experiments on emulated links run the server and the client in two containers that shape their traffic with `tc netem`. They need Docker and one image:
+
+```bash
+docker build -f benchmarks/netem_docker/Dockerfile -t transform-netem .
+```
+
+## Running the server
+
+```bash
+cd python-server && BIRD_SQLITE_ROOT=../data/dev_20240627 .venv/bin/uvicorn server_app:app --host 127.0.0.1 --port 8000
+```
+
+The MCP endpoint is `http://localhost:8000/mcp/mcp`. The tests run with:
+
+```bash
+cd python-server && .venv/bin/python -m unittest discover -s tests
+```
+
+## Reproducing the paper
+
+Fetch the data first (`DATA.md`). Each experiment has a run script that writes CSV files under `results/` and an analysis module that turns them into the tables. `benchmarks/README.md` has the exact commands, including the repeated runs.
+
+| In the paper | Run | Analyze |
+|---|---|---|
+| Census of tool results (Figure 1) | `python -m benchmarks.sweeps.census` | `python -m benchmarks.analysis.census` |
+| BIRD on emulated links (Table 1, Figure 3) | `benchmarks/scripts/run_tables_netem.sh` | `python -m benchmarks.analysis.table_transport` |
+| TPC-DS and the three large tables (Table 2) | `DATASET=tpcds\|lineitem\|acs\|ontime benchmarks/scripts/run_tables_netem.sh` | `python -m benchmarks.analysis.table_transport` |
+| Recorded agent runs, bytes (Table 3) | `benchmarks/scripts/run_gateway_replay.sh` | `python -m benchmarks.analysis.gateway_replay` |
+| Recorded agent runs, time and ablation (Table 5) | `benchmarks/scripts/run_gateway_netem.sh` | `python -m benchmarks.analysis.gateway_replay` |
+| Live agent run (Table 4) | `python -m benchmarks.sweeps.live_agent`, then `DATASET=live benchmarks/scripts/run_tables_netem.sh` | `python -m benchmarks.analysis.live_agent` |
+| One table at five sizes (Figure 4) | `benchmarks/scripts/run_delivery_netem.sh` | `python -m benchmarks.analysis.delivery_cost` |
+| Sampled sizes | none | `python -m benchmarks.analysis.size_predictor` |
+
+Measurements are not in the repository. The numbers in the paper come from one host (Apple M4 Pro, 14 cores, 48 GB) and will differ on other hardware.
+
+## Workshop paper
+
+`novas-workshop/main.tex` is the workshop paper, "TransForm: Dynamic Format Selection for MCP Tool Outputs in Agentic Data Systems" (Mukkera and Liu, NOVAS at VLDB 2026). Build it with `cd novas-workshop && latexmk -pdf main.tex`.
