@@ -480,7 +480,7 @@ def _deliver_table(result_id: str, target: OptimizationTarget, *, n_rows: int, n
         default_bytes = hints_for_select["parquet_bytes" if chosen == "parquet_blob" else "arrow_ipc_bytes"]
         alt_arm = cost_aware_table_arm(result_id, chosen, int(default_bytes), target)
         if alt_arm is not None:
-            return _codec_arm_reply(alt_arm, chosen, result_id, target)
+            return _codec_arm_reply(alt_arm, chosen, result_id, target, in_meta)
     if size_hints.get("sampled_rows"):
         encode_chosen_blob(config, chosen, comp, enc_strat, ipc_comp)
 
@@ -517,15 +517,29 @@ def _compressed_json_reply(result_id: str, config: ResultConfig, target: Optimiz
     return maybe_inline(reply, lambda: body, len(body), "application/zstd", in_meta)
 
 
-def _codec_arm_reply(alt_arm: str, chosen: str, result_id: str, target: OptimizationTarget) -> CallToolResult:
+def _codec_arm_reply(alt_arm: str, chosen: str, result_id: str, target: OptimizationTarget,
+                     in_meta: Optional[bool] = None) -> CallToolResult:
     """The chosen container under another registered codec, which the codec trial found cheaper on this link. The reply
     keeps the container's arm as chosen_format and names the codec arm in decode.arm."""
     spec = REGISTRY.get(alt_arm)
     descriptor = fetch_arm(alt_arm, result_id).structured_content or {}
-    return _descriptor_reply("tabular", chosen, target, descriptor, {
+    reply = _descriptor_reply("tabular", chosen, target, descriptor, {
         "encoding": "parquet" if spec.container == "parquet" else "arrow_ipc", "transport": "http_blob",
         "url": descriptor.get("url"), "arm": alt_arm, "codec": spec.codec, "level": spec.level,
     }, f"Returning {alt_arm} descriptor (cost-aware codec choice for {chosen}): {descriptor.get('url')}")
+    cfg = results.RESULT_REGISTRY[descriptor["id"]]
+
+    def encode_alt() -> Optional[bytes]:
+        table = results.resolve_arrow_table(cfg)
+        if spec.container == "parquet":
+            data = arms.encode_parquet(table, spec.codec, spec.level, cfg.encoding_strategy or settings.encoding_strategy())
+        else:
+            data = arms.encode_arrow_ipc(table, spec.codec)
+        if in_meta is True and int(len(data) * delivery_cost.BASE64) + delivery_cost.meta_overhead_bytes() > delivery_cost.inline_max_bytes():
+            return None
+        return data
+
+    return maybe_inline(reply, encode_alt, None, BLOB_MIME[chosen], in_meta)
 
 
 # ----- SQL results -------------------------------------------------------------------------------------------------

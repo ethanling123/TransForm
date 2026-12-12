@@ -256,3 +256,28 @@ class TableCodecInServer(unittest.TestCase):
     def test_min_bytes_never_swaps_the_arm(self):
         with environ(FORMAT_COST_AWARE="1", FORMAT_LATENCY_NETWORK_MBPS="5"):
             self.assertNotIn("arm", self.auto("min_bytes")["decode"])
+
+    def test_codec_arm_reply_preserves_inline_meta_when_it_fits(self):
+        import base64
+        import io
+        import pyarrow.parquet as pq
+        import delivery
+        from format_selector import OptimizationTarget
+
+        # Large cap so inline_meta is allowed; verify bytes arrive in _meta and decode cleanly
+        with environ(FORMAT_DELIVERY_INLINE_MAX_BYTES="10000000"):
+            result = delivery._codec_arm_reply("parquet_lz4_blob", "parquet_blob", self.rid, OptimizationTarget.MIN_LATENCY, in_meta=True)
+        self.assertEqual(result.structured_content["decode"]["transport"], "inline_meta")
+        self.assertEqual(result.structured_content["decode"]["arm"], "parquet_lz4_blob")
+        meta = (result.meta or {}).get(delivery.INLINE_META_KEY)
+        self.assertIsNotNone(meta)
+        self.assertEqual(pq.read_table(io.BytesIO(base64.b64decode(meta["data"]))).num_rows, self.rows)
+
+    def test_codec_arm_reply_falls_back_to_link_when_over_inline_cap(self):
+        import delivery
+        from format_selector import OptimizationTarget
+
+        with environ(FORMAT_DELIVERY_INLINE_MAX_BYTES="100"):
+            result = delivery._codec_arm_reply("parquet_lz4_blob", "parquet_blob", self.rid, OptimizationTarget.MIN_LATENCY, in_meta=True)
+        self.assertEqual(result.structured_content["decode"]["transport"], "http_blob")
+        self.assertIsNone((result.meta or {}).get(delivery.INLINE_META_KEY))

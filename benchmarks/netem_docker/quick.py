@@ -32,7 +32,6 @@ import pyarrow.parquet as pq
 
 from client.mcp_client import (
     call_large_arrow_ipc_blob,
-    call_large_json,
     call_large_parquet_blob,
     call_large_result_auto,
     connect,
@@ -66,53 +65,66 @@ async def raw_url(session, rid):
     return out.structuredContent["url"]
 
 
-async def table_formats(session, client, rid, n_rows, n_cols):
+def table_formats(session, client, n_rows, n_cols):
     """(label, fetch-and-decode coroutine) per forced arm for one uploaded table, and the selector last."""
 
-    async def json_fmt():
-        records = await call_large_json(session, n_rows, n_cols, result_id=rid)
-        return len(json.dumps(records, separators=(",", ":")).encode()), len(records)
+    def decode_table(body: bytes, encoding: str) -> pa.Table:
+        return pq.read_table(io.BytesIO(body)) if encoding == "parquet" else ipc.open_file(pa.BufferReader(body)).read_all()
 
-    async def parquet_fmt():
+    async def json_fmt(rid):
+        result = await session.call_tool("large_json_once", arguments={"n_rows": n_rows, "n_cols": n_cols, "result_id": rid})
+        if result.isError:
+            raise RuntimeError(result.content[0].text[:80])
+        text = result.content[0].text
+        return len(text.encode()), len(json.loads(text))
+
+    async def parquet_fmt(rid):
         data = await fetch_blob(client, (await call_large_parquet_blob(session, n_rows, n_cols, result_id=rid))["url"])
         return len(data), pq.read_table(io.BytesIO(data)).num_rows
 
-    async def arrow_fmt():
+    async def arrow_fmt(rid):
         data = await fetch_blob(client, (await call_large_arrow_ipc_blob(session, n_rows, n_cols, result_id=rid))["url"])
         return len(data), ipc.open_file(pa.BufferReader(data)).read_all().num_rows
 
-    async def json_zstd_fmt():
+    async def json_zstd_fmt(rid):
         out = await session.call_tool("fetch_arm", arguments={"arm": "json_zstd_blob", "result_id": rid})
         wire, records = await fetch_json_zstd(client, out.structuredContent["url"])
         return wire, len(records)
 
-    async def selector(target):
+    async def selector(rid, target):
         out = await call_large_result_auto(session, n_rows, n_cols, result_id=rid, optimization_target=target)
         chosen = out["chosen_format"]
-        if out.get("decode", {}).get("arm"):
-            chosen += ":" + out["decode"]["arm"]
+        decode = out["decode"]
+        if decode.get("arm"):
+            chosen += ":" + decode["arm"]
         if chosen == "json":
-            return len(json.dumps(out["payload"], separators=(",", ":")).encode()), -1, chosen
+            records = out["payload"]["records"]
+            return len(json.dumps(out["payload"], separators=(",", ":")).encode()), len(records), chosen
         if chosen == "json_zstd_blob":
             if "inline_bytes" in out:
-                return len(out["inline_bytes"]), len(decode_json_zstd(out["inline_bytes"], out["decode"]["uncompressed_bytes"])), chosen + " inline"
-            wire, records = await fetch_json_zstd(client, out["decode"]["url"])
+                return len(out["inline_bytes"]), len(decode_json_zstd(out["inline_bytes"], decode["uncompressed_bytes"])), chosen + " inline"
+            wire, records = await fetch_json_zstd(client, decode["url"])
             return wire, len(records), chosen
         if "inline_bytes" in out:
-            return len(out["inline_bytes"]), -1, chosen + " inline"
-        url = out["decode"]["url"]
+            table = decode_table(out["inline_bytes"], decode["encoding"])
+            return len(out["inline_bytes"]), table.num_rows, chosen + " inline"
+        url = decode["url"]
         if out["chosen_format"].endswith("_stream"):
-            total = sum([len(c) + 8 async for c in fetch_stream_chunks(client, url)])
-            return total, -1, chosen
-        return len(await fetch_blob(client, url)), -1, chosen
+            chunks = [c async for c in fetch_stream_chunks(client, url)]
+            rows = sum(decode_table(c, decode["encoding"]).num_rows for c in chunks)
+            return sum(len(c) + 8 for c in chunks), rows, chosen
+        body = await fetch_blob(client, url)
+        return len(body), decode_table(body, decode["encoding"]).num_rows, chosen
 
     return [("json", json_fmt), ("parquet_blob", parquet_fmt), ("arrow_ipc_blob", arrow_fmt), ("json_zstd_blob", json_zstd_fmt),
-            ("selector min_bytes", lambda: selector("min_bytes")), ("selector min_latency", lambda: selector("min_latency"))]
+            ("selector min_bytes", lambda rid: selector(rid, "min_bytes")),
+            ("selector min_latency", lambda rid: selector(rid, "min_latency"))]
 
 
-async def timed(fn, expect_rows):
+async def timed(register_fn, fn, expect_rows):
+    rid = await register_fn()
     t = time.perf_counter()
-    result = await fn()
+    result = await fn(rid)
     elapsed = time.perf_counter() - t
     nbytes, rows, *chosen = result
     if rows >= 0 and rows != expect_rows:
@@ -151,10 +163,14 @@ async def main():
         record("link", f"4 MB download = {len(resp.content) * 8 / download_s / 1e6:.1f} Mbit/s", "", len(resp.content), download_s)
 
         for n in (int(n) for n in args.rows.split(",")):
-            up = await register_materialized(client, _parquet(uploaded_table(n)))
-            for label, fn in await table_formats(session, client, up["result_id"], n, 6):
-                await timed(fn, n)
-                runs = [await timed(fn, n) for _ in range(args.reps)]
+            blob = _parquet(uploaded_table(n))
+
+            async def fresh(b=blob):
+                return (await register_materialized(client, b))["result_id"]
+
+            for label, fn in table_formats(session, client, n, 6):
+                await timed(fresh, fn, n)
+                runs = [await timed(fresh, fn, n) for _ in range(args.reps)]
                 record(f"text arm {n} rows", label, runs[-1][2], runs[-1][0], statistics.median(r[1] for r in runs))
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
