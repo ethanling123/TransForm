@@ -1,0 +1,149 @@
+\documentclass[sigconf, nonacm]{acmart}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17, every axis/.append style={font=\footnotesize, tick label style={font=\scriptsize}, legend style={font=\scriptsize, draw=none, fill=none}, title style={font=\footnotesize, yshift=-1ex}}}
+
+\newcommand{\figcolwidth}{\linewidth}
+\newcommand{\figfullwidth}{\textwidth}
+\newcommand{\system}{TransForm}
+\newcommand{\meta}{\texttt{\_meta}}
+\emergencystretch=2em
+
+\usepackage[active,tightpage]{preview}
+\setlength\PreviewBorder{0pt}
+
+\tikzset{lane/.style={draw=black!50, densely dashed}, msg/.style={-latex, thick}, lbl/.style={font=\scriptsize, midway, above, inner sep=1.5pt},
+  who/.style={font=\footnotesize\bfseries}, data/.style={-latex, thick, blue!60!black}}
+\newcommand{\lanes}[1]{\useasboundingbox (-0.5,0.6) rectangle (3.8,-3.45); \node[who] at (0,0.35) {Client}; \node[who] at (3.3,0.35) {Server}; \draw[lane] (0,0.1) -- (0,#1); \draw[lane] (3.3,0.1) -- (3.3,#1);}
+\pgfplotsset{birdbars/.style={ybar, bar width=4.5pt, width=0.36\textwidth, height=4.4cm, ymin=0, enlarge x limits=0.25,
+    symbolic x coords={a,b,c}, xtick=data, xticklabels={4--64\,KB (75),64\,KB--1\,MB (42),over 1\,MB (6)}, ymajorgrids}}
+\pgfplotsset{costrows/.style={width=0.36\textwidth, height=4.4cm, log basis x=2,
+    xtick={100,400,1600,6400,25600}, xticklabels={100,400,1{,}600,6{,}400,25{,}600}, xlabel={Rows}, ymajorgrids}}
+
+\begin{document}
+
+\begin{preview}\linewidth=241.14749pt
+  \begin{tikzpicture}
+    \begin{axis}[width=\linewidth, height=4.6cm, xmode=log, log basis x=2, xmin=16, xmax=1048576, ymin=0, ymax=100,
+        xtick={16,256,4096,65536,1048576}, xticklabels={16\,B,256\,B,4\,KB,64\,KB,1\,MB},
+        xlabel={Size of a tool result}, ylabel={Cumulative share (\%)}, ymajorgrids, legend pos=south east]
+      \addplot[thick, blue!70!black, mark=*, mark size=1pt] coordinates {(16,7.0) (32,14.2) (64,22.4) (128,40.0) (256,54.6) (512,67.4) (1024,76.6) (2048,84.9) (4096,90.1) (8192,93.8) (16384,96.4) (32768,98.5) (65536,99.6) (131072,100.0) (262144,100.0) (524288,100.0) (1048576,100.0)};
+      \addplot[thick, red!70!black, dashed, mark=square*, mark size=1pt] coordinates {(16,0.0) (32,0.1) (64,0.3) (128,1.0) (256,2.2) (512,4.2) (1024,7.1) (2048,12.3) (4096,18.9) (8192,28.0) (16384,41.2) (32768,62.2) (65536,83.7) (131072,97.8) (262144,99.9) (524288,100.0) (1048576,100.0)};
+      \legend{of results, of bytes}
+    \end{axis}
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \lanes{-3.1}
+    \draw[msg] (0,-0.5) -- (3.3,-0.5) node[lbl] {\texttt{tools/call}};
+    \draw[data] (3.3,-1.2) -- (0,-1.2) node[lbl] {result: JSON records};
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \lanes{-3.1}
+    \draw[msg] (0,-0.5) -- (3.3,-0.5) node[lbl] {\texttt{tools/call}};
+    \draw[data] (3.3,-1.2) -- (0,-1.2) node[lbl] {envelope + blob in \meta{}};
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \lanes{-3.1}
+    \draw[msg] (0,-0.5) -- (3.3,-0.5) node[lbl] {\texttt{tools/call}};
+    \draw[msg] (3.3,-1.2) -- (0,-1.2) node[lbl] {envelope + descriptor};
+    \draw[msg] (0,-1.9) -- (3.3,-1.9) node[lbl] {\texttt{GET} data plane};
+    \draw[data] (3.3,-2.6) -- (0,-2.6) node[lbl] {blob};
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \lanes{-3.1}
+    \draw[msg] (0,-0.5) -- (3.3,-0.5) node[lbl] {\texttt{tools/call}};
+    \draw[msg] (3.3,-1.2) -- (0,-1.2) node[lbl] {envelope + descriptor};
+    \draw[msg] (0,-1.9) -- (3.3,-1.9) node[lbl] {\texttt{GET} data plane};
+    \draw[data] (3.3,-2.4) -- (0,-2.4) node[lbl] {chunk 1};
+    \draw[data] (3.3,-2.75) -- (0,-2.75);
+    \draw[data] (3.3,-3.0) -- (0,-3.0) node[font=\scriptsize, midway, below, inner sep=1.5pt] {chunk $n$};
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \begin{axis}[birdbars, title={LAN}, ylabel={Seconds}, legend to name=birdlegend, legend columns=5, legend style={/tikz/every even column/.append style={column sep=6pt}}]
+      \addplot[fill=black!55, draw=black] coordinates {(a,2.59) (b,2.16) (c,2.07)};
+      \addplot[fill=blue!55, draw=black] coordinates {(a,2.62) (b,2.14) (c,1.90)};
+      \addplot[fill=blue!20, draw=black] coordinates {(a,2.56) (b,2.19) (c,2.01)};
+      \addplot[fill=orange!70, draw=black] coordinates {(a,3.00) (b,2.18) (c,1.20)};
+      \addplot[fill=red!65!black, draw=black] coordinates {(a,2.73) (b,2.04) (c,1.19)};
+      \legend{JSON once, Once + HTTP zstd, Once + HTTP brotli, Selector, Cost model}
+    \end{axis}
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \begin{axis}[birdbars, title={WAN}]
+      \addplot[fill=black!55, draw=black] coordinates {(a,8.77) (b,8.48) (c,7.67)};
+      \addplot[fill=blue!55, draw=black] coordinates {(a,8.58) (b,6.42) (c,3.01)};
+      \addplot[fill=blue!20, draw=black] coordinates {(a,8.51) (b,6.47) (c,3.09)};
+      \addplot[fill=orange!70, draw=black] coordinates {(a,15.02) (b,11.29) (c,3.37)};
+      \addplot[fill=red!65!black, draw=black] coordinates {(a,8.71) (b,6.34) (c,2.64)};
+    \end{axis}
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \begin{axis}[birdbars, title={Cellular}]
+      \addplot[fill=black!55, draw=black] coordinates {(a,16.56) (b,25.80) (c,39.20)};
+      \addplot[fill=blue!55, draw=black] coordinates {(a,14.83) (b,12.28) (c,4.70)};
+      \addplot[fill=blue!20, draw=black] coordinates {(a,14.98) (b,12.99) (c,7.28)};
+      \addplot[fill=orange!70, draw=black] coordinates {(a,29.40) (b,22.20) (c,6.00)};
+      \addplot[fill=red!65!black, draw=black] coordinates {(a,15.13) (b,14.63) (c,7.15)};
+    \end{axis}
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+\ref{birdlegend}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \begin{loglogaxis}[costrows, title={LAN}, ylabel={Milliseconds}, legend pos=north west]
+      \addplot[thick, black!60, mark=x] coordinates {(100,4) (400,5) (1600,12) (6400,36) (25600,141)};
+      \addplot[thick, orange!80!black, dashed, mark=triangle*] coordinates {(100,8) (400,9) (1600,12) (6400,9) (25600,14)};
+      \addplot[thick, red!65!black, mark=*] coordinates {(100,5) (400,6) (1600,9) (6400,7) (25600,15)};
+      \legend{JSON in the reply, Selector's rules, Cost model}
+    \end{loglogaxis}
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \begin{loglogaxis}[costrows, title={WAN}]
+      \addplot[thick, black!60, mark=x] coordinates {(100,86) (400,95) (1600,133) (6400,292) (25600,881)};
+      \addplot[thick, orange!80!black, dashed, mark=triangle*] coordinates {(100,170) (400,173) (1600,181) (6400,194) (25600,289)};
+      \addplot[thick, red!65!black, mark=*] coordinates {(100,87) (400,90) (1600,99) (6400,119) (25600,233)};
+    \end{loglogaxis}
+  \end{tikzpicture}
+\end{preview}
+
+\begin{preview}
+  \begin{tikzpicture}
+    \begin{loglogaxis}[costrows, title={Cellular}]
+      \addplot[thick, black!60, mark=x] coordinates {(100,179) (400,331) (1600,381) (6400,1370) (25600,4572)};
+      \addplot[thick, orange!80!black, dashed, mark=triangle*] coordinates {(100,331) (400,344) (1600,373) (6400,660) (25600,1296)};
+      \addplot[thick, red!65!black, mark=*] coordinates {(100,172) (400,336) (1600,361) (6400,739) (25600,1303)};
+    \end{loglogaxis}
+  \end{tikzpicture}
+\end{preview}
+
+\end{document}

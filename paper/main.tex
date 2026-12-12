@@ -1,0 +1,427 @@
+\documentclass[sigconf, nonacm]{acmart}
+
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+\newcommand{\figpage}[1]{\includegraphics[page=#1]{figures/figures.pdf}}
+\newcommand{\figcolwidth}{\linewidth}
+\newcommand{\figfullwidth}{\textwidth}
+\newcommand{\system}{TransForm}
+\newcommand{\meta}{\texttt{\_meta}}
+\emergencystretch=2em
+
+\begin{document}
+
+\title{\system{}: Choosing How MCP Tool Results Travel, per Result and per Link}
+
+\author{Ethan Ling}
+\affiliation{%
+  \institution{Purdue University}
+  \country{USA}
+}
+\email{linge@purdue.edu}
+
+\author{Chunwei Liu}
+\affiliation{%
+  \institution{Purdue University}
+  \country{USA}
+}
+\email{chunwei@purdue.edu}
+
+\begin{abstract}
+Model Context Protocol (MCP) servers return tool results as JSON, and the protocol does not say when a result should instead be compressed, carried in metadata or left behind a link. We present \system{}, in which the delivery of a tool result is a single decision per result and per link, priced by one cost model. We evaluate it on emulated LAN, WAN and cellular links against a JSON reply that carries the records once and HTTP compression of that reply. For slices of TPC-DS, selecting a columnar encoding delivers an Arrow table in 0.5\,s, 10.6\,s and 50.4\,s against 12.3\,s, 26.9\,s and 83.9\,s for the faster of the two HTTP-compressed replies, and in 4.1\,s, 14.3\,s and 54.2\,s when the client needs records. On BIRD dev and on 27{,}478 recorded tool calls, our cost model avoids the round-trip regressions of rule-based link selection and matches HTTP compression of a records-once reply, while our cost-based \texttt{Content-Encoding} adapts the HTTP codec to the link without hurting large LAN responses. Compared to hand-configured rules, the cost model makes the same choices at the same latency while replacing separate heuristics with a single score. In a live run, a model answering BIRD dev questions through a SQL tool received results with a median of one row. Taken together, our results separate two regimes: columnar format selection pays off strongly for large tables moved between applications over MCP, while for typical small agent calls, sending records once with link-appropriate HTTP compression is enough.
+\end{abstract}
+
+\maketitle
+
+\pagestyle{plain}
+\begingroup\small\noindent\raggedright\textbf{Artifact availability:}\\
+The source code and the scripts that produce the measurements are available at \url{https://github.com/ethanling123/TransForm}.
+\endgroup
+
+\section{Introduction}
+\label{sec:intro}
+
+AI agents are increasingly deployed as tool-using systems, and Model Context Protocol (MCP) is the interoperability layer through which their tool calls and results flow~\cite{guoMcpEcosystem2025}. In MCP a tool result is a JSON value inside a JSON-RPC reply. This is the right choice for most results, because they are small and the reply is the only round trip they need. For large tabular results, such as a query result of a hundred thousand rows, it is a poor fit. Building the records, serializing them as JSON, sending the bytes and parsing them on the client all grow with the size of the table.
+
+Result-set serialization can dominate the cost of moving data out of a database. Raasveldt and M\"uhleisen measured it for the client protocols of major database systems and showed that the best choice depends on the link~\cite{raasveldtHostage2017}, and ConnectorX measured it for dataframes~\cite{connectorx2022}. The \system{} workshop paper applied this observation to MCP~\cite{transformNovas2026}, and this paper extends that system. There, the reply carries a small envelope and a descriptor, the table travels over streamable HTTP as Parquet or Arrow IPC, and a selector on the server chooses the representation per query. Since then, moving a result out of the reply has become common practice. Resource links have been part of the MCP specification since revision 2025-06-18~\cite{mcpSpecChangelog20250618}, Frees described the pattern for query results~\cite{freesResourceLink2025}, and a draft extension standardizes download targets in the result's metadata~\cite{mcpFilesExtension}.
+
+\smallskip
+\noindent\textbf{Limitations of the workshop system.}
+The workshop system left three gaps that this paper addresses. (i) It made its decision in three separate places: a fixed byte cutoff under which a table goes into the reply as JSON, a comparison of encoded sizes above that cutoff, and a separate rule for carrying a small blob in the reply. None of these took the round-trip time of the link into account. (ii) To compare sizes, the server encoded every candidate in full. (iii) Its only baseline was an uncompressed JSON reply, in which the MCP Python library additionally sends the records twice. A practitioner who wants a faster server would first send the records once and turn on HTTP compression.
+
+\smallskip
+\noindent\textbf{Our approach.}
+In this paper, \system{} treats the delivery of a tool result as a single decision. Every way in which a result can reach the client is an option with the same four costs: round trips, transfer time at the link's speed, encode time and decode time. The options are the JSON records in the reply, and compressed JSON, Arrow IPC or Parquet carried in the reply's \meta{}, behind a link, or as a chunk stream. The server picks the cheapest option for the caller's optimization target, sizing the options from a sample of the rows and fully encoding only the one it sends. The same cost model also chooses the \texttt{Content-Encoding} of a reply, and as an extension a gateway applies it to the results of unmodified MCP servers.
+
+We evaluate this unified model against both baselines on table workloads and recorded agent traffic over emulated links. On large tables, columnar selection beats a compressed JSON reply by wide margins (25 to 50$\times$ on the LAN and 2.5 to 4$\times$ on the WAN), because it avoids serializing and parsing JSON altogether. On BIRD-sized results and on recorded MCP agent calls (which average 8\,KB to 21\,KB of text and JSON), the cost model eliminates the extra-round-trip regressions of the workshop rules and matches HTTP compression, while cost-based \texttt{Content-Encoding} avoids the LAN penalty of always using brotli. Across these workloads, replacing separate hand-tuned rules with a single cost score preserves both choice quality and latency while mapping out where format selection is actually needed.
+
+\smallskip
+\noindent\textbf{Contributions.}\par\nopagebreak\vspace{-0.25\baselineskip}
+\begin{itemize}
+  \item \textbf{Delivery as one decision.} We present a registry of delivery arms and one cost model over JSON in the reply, compressed JSON, Arrow IPC and Parquet, each in the reply, in \meta{}, behind a link or streamed. The model prices round trips, transfer, encode and decode, and replaces the size comparison and the separate inline rule of the workshop system. The same cost also chooses the \texttt{Content-Encoding} of a reply, and a gateway extends the selection to the results of unmodified MCP servers (Section~\ref{sec:design}).
+  \item \textbf{Sizes from a row sample.} The server can size each option from a sample of the rows and encode only the one it sends. At 2{,}000 rows the sample picks the option that full encoding picks in 191 of 196 cases (Section~\ref{sec:eval-cost}).
+  \item \textbf{Evaluation against practical baselines.} We evaluate the selection against JSON sent once and HTTP compression, on three table workloads and three recorded agent benchmarks, over emulated links (Section~\ref{sec:eval}).
+  \item \textbf{Where selection pays off.} A live agent run and a census of 4.4 million recorded tool results show that question-answering models receive small results, letting us separate the large-table workloads where columnar selection pays off from the small-result traffic where records-once JSON with adaptive HTTP compression is enough (Sections~\ref{sec:census}, \ref{sec:eval-agent} and~\ref{sec:eval-live}).
+\end{itemize}
+
+\section{Background and motivation}
+\label{sec:background}
+
+\subsection{Tool results in MCP today}
+\label{sec:mcp}
+
+\paragraph{Text and structured content.}
+A tool result is a list of content blocks. A block is text, an image or audio clip as base64, an embedded resource, or a resource link~\cite{mcpSpecTools}. Since revision 2025-06-18 a result may also carry structured content, a JSON value described by an output schema~\cite{mcpSpecChangelog20250618}. The specification says that a tool that returns structured content should also return the same JSON serialized in a text block~\cite{mcpSpecTools}. The MCP Python library does so, and a tool that returns records therefore sends them twice. This duplication was raised in the MCP project in October 2025~\cite{mcpSep1624}, but the proposals to change it were closed unmerged or withdrawn~\cite{mcpSep2200,mcpSep3279}, so the recommendation stands. We report two JSON baselines throughout: the reply that the library sends, and a reply that carries the records once as compact text.
+
+\paragraph{Compression and large results.}
+With the Streamable HTTP transport each request is one POST, which the server answers with a JSON body or with a stream of server-sent events~\cite{mcpSpecStreamableHttp}. The transport page does not mention \texttt{Content-Encoding}. HTTP itself lets a client list the content codings it accepts and lets the server pick one~\cite{rfc9110}, so compressing a reply is permitted by HTTP but unspecified by MCP. Using zstd~\cite{rfc8878} or brotli~\cite{rfc7932} requires a change to the MCP Python client, whose HTTP library accepts only gzip and deflate as installed. For a large result, cursor pagination exists only for the list operations of the protocol~\cite{mcpSpecPagination}; a resource link lets the client read the result through the protocol or fetch it directly. The draft files extension places download targets with a URL, a size and a digest in the result's \meta{}, with a static byte limit under which a file may travel inline as base64~\cite{mcpFilesExtension}. A discussion in the MCP project proposed a text summary plus a link to Parquet for tabular output and left format negotiation open~\cite{mcpDiscussion930}. MCP thus has several ways to carry a large or binary result, but none of them says when to use which, or in what format.
+
+\subsection{A census of tool results}
+\label{sec:census}
+
+Our table benchmarks are text-to-SQL workloads rather than MCP workloads. To see what MCP servers return, we measured every tool result in Toucan~\cite{toucanEmnlp2026}, a public corpus of agent runs with real tool executions against MCP servers. It contains 4{,}411{,}144 results from 1{,}340{,}884 runs, 495 servers and 4{,}159 tools, or 10{,}162\,MB in all.
+
+\paragraph{Result sizes.}
+The median result is 210 bytes, the 90th percentile 4{,}061 bytes and the largest 945{,}342 bytes (Figure~\ref{fig:census}). Of the results, 90.1\% are at or under 4{,}096 bytes and hold 18.9\% of the bytes, while the largest 1\% hold 29.9\%. A decision about delivery therefore matters for a minority of calls that carry most of the data.
+
+\paragraph{Result shapes.}
+By shape, text is 44.3\% of the results and JSON objects are 43.4\%, with medians of 97 and 219 bytes. JSON tables and nested JSON records are 8.0\% and 3.0\% of the results but 25.0\% and 16.7\% of the bytes. Tables of scalars with two or more rows that Arrow can type are 5.7\% of the results and 19.9\% of the bytes, with a median of 8 rows. At that size a columnar file loses to compressed text: JSON with zstd is 25.1\% of the bytes of the tables as recorded JSON, Arrow IPC with zstd 44.1\%, Parquet with zstd 63.5\% and CSV 65.5\%. This is why compressed JSON is an arm of the selector (Section~\ref{sec:selector}), and it is a first sign that on typical MCP results a columnar selector has little to add to compression.
+
+\paragraph{Implications for delivery.}
+Results of this size are dominated by round trips. On the emulated WAN of Section~\ref{sec:setup} a round trip takes 80\,ms, and a table of 100 rows (13\,KB as JSON) takes 86\,ms in the reply but about 170\,ms behind a link, regardless of the encoding. Moving a result behind a link only pays off when the smaller payload saves more than one round trip of transfer time. For large tables, HTTP compression reduces wire bytes but still leaves JSON serialization and parsing on the critical path; a columnar arm avoids both (Section~\ref{sec:eval-tables}). Prior work has long shown that the best compression depends on the link~\cite{adoc2002,ace2006,raasveldtHostage2017}. We observe the same for MCP, where always using brotli is the wrong choice for large results on a fast link (Section~\ref{sec:eval-agent}).
+
+\begin{figure}[t]
+  \centering
+  \figpage{1}
+  \caption{Tool results in Toucan by size (4{,}411{,}144 results, 10{,}162\,MB): the share of results and the share of bytes in results up to a size.}
+  \label{fig:census}
+\end{figure}
+
+\section{\system{} design}
+\label{sec:design}
+
+\subsection{Control plane and data plane}
+\label{sec:planes}
+\system{} keeps the split of the workshop system. On the control plane, which is MCP, a tool call returns a small envelope and, when the result does not travel in the reply, a descriptor that names the encoding, the transport and a URL. The data plane is HTTP on the same origin, from which the client fetches the bytes named by the descriptor, either as a whole blob or as a length-prefixed stream of chunks. Selection is fused into the tool call: the server sizes the candidates, chooses and answers in one MCP exchange, and a second request follows only when the chosen option needs one.
+Figure~\ref{fig:options} shows the four ways in which a result can reach the client; the cost model of Section~\ref{sec:cost} prices each of them.
+
+\begin{figure*}[t]
+  \centering
+  \begin{subfigure}[t]{0.24\textwidth}\centering
+    \figpage{2}
+    \caption{In the reply}
+  \end{subfigure}\hfill
+  \begin{subfigure}[t]{0.24\textwidth}\centering
+    \figpage{3}
+    \caption{In \meta{}}
+  \end{subfigure}\hfill
+  \begin{subfigure}[t]{0.24\textwidth}\centering
+    \figpage{4}
+    \caption{Behind a link}
+  \end{subfigure}\hfill
+  \begin{subfigure}[t]{0.24\textwidth}\centering
+    \figpage{5}
+    \caption{As a stream}
+  \end{subfigure}
+  \caption{The four ways in which a tool result reaches the client. Black arrows are control-plane messages and requests; blue arrows carry the result's data. Options (a) and (b) add no round trip to the tool call, while (c) and (d) add one.}
+  \label{fig:options}
+\end{figure*}
+
+\subsection{The arm registry}
+\label{sec:arms}
+The workshop system hard-wired its delivery options into the selector and the HTTP routes. We replace this with a registry in which each option is an \emph{arm}. An arm is a record of its modality (table or bytes), container (JSON, Parquet, Arrow IPC or raw), codec and level, transport, and whether the selector may choose it. A handle minted for any arm is fetched from one route, which dispatches on the arm's record and returns a content digest with the bytes. Arms that the selector never chooses stay reachable by name, which lets an experiment force each arm and the selector in the same run.
+
+For tables the selectable arms are the JSON records, JSON compressed with zstd, a Parquet blob, an Arrow IPC blob, and a chunk stream for each of the two columnar containers. Both columnar containers use zstd, where the workshop system used snappy for Parquet and no compression for Arrow IPC. On BIRD this change cuts Parquet bytes by 13\% to 40\% and Arrow IPC bytes by 74\% to 91\%. For text and other bytes the arms are the payload raw or under gzip, zstd or brotli.
+
+\subsection{Selection for tables}
+\label{sec:selector}
+The selector takes an optimization target from the caller. A result whose JSON is at most 4{,}096 bytes goes into the reply, and the other arms are not sized. Above the cutoff, \texttt{min\_bytes} takes the smallest arm, \texttt{min\_latency} scores each arm as its transfer time at the link's speed plus its decode time, and \texttt{min\_time\_to\_first\_rows} routes a large result to a chunk stream. We refer to this procedure as the selector's \emph{rules}. Under the rules every result over the cutoff travels behind a link. An optional \emph{inline rule}, off by default in the workshop system, instead carries a blob under a byte limit in the reply.
+
+\paragraph{Compressed JSON}
+For a table whose JSON is over the cutoff and at most 1\,MB the server also encodes the records as JSON with zstd at level 3 and offers the size as one more candidate. \texttt{min\_latency} charges this candidate the transfer time plus the time to parse the uncompressed JSON. In the Toucan census, compressed JSON is the smallest arm for 96.6\% of recorded tables above the cutoff. With it the selector's bytes over all the recorded tables fall from 41.8\% to 31.4\% of the JSON.
+
+\subsection{Delivery cost model}
+\label{sec:cost}
+As discussed in Section~\ref{sec:intro}, the rules make their decision in three places and do not account for round trips. The delivery cost model replaces the size comparison and the inline rule with a single score, and keeps the cutoff as a fast path. Each way of delivering a table is an option~$o$ with time
+\[
+  T(o) \;=\; k_o R \;+\; \frac{s_o + h_o}{B} \;+\; e_o \;+\; d_o ,
+\]
+where $R$ is the round-trip time of the link and $B$ its speed, $k_o$ is the number of round trips the option adds to the tool call, $s_o$ is its encoded size and $h_o$ its fixed overhead in bytes, and $e_o$ and $d_o$ are its encode and decode times. The options are:
+\begin{itemize}
+  \item \textbf{In the reply.} The JSON records are returned in the tool result. This adds no round trip, but the JSON has to be built, cross the link and be parsed.
+  \item \textbf{In \meta{}.} A blob arm is base64-encoded in the result's \meta{}. This also adds no round trip, at the cost of a third more bytes than the blob itself.
+  \item \textbf{Behind a link.} The reply carries a descriptor, and the client then makes one request for the blob. This costs one round trip, the blob's bytes, and the bytes of the descriptor and the request.
+  \item \textbf{As a stream.} The reply carries a descriptor and the client then reads chunks. This costs one round trip to the first chunk, with the remaining chunks following it.
+\end{itemize}
+\texttt{min\_latency} takes the least time to the whole table, \texttt{min\_bytes} the fewest bytes on the wire, where a link pays for its descriptor and its request, and \texttt{min\_time\_to\allowbreak\_first\_rows} the least time to the first rows. No option may put more than 1\,MB into a tool result. Below the cutoff the server still does not size the other arms, and small results stay in the reply as before.
+
+Text and other bytes are priced in the same way. Their options are the text itself in the tool result, or the payload raw or under each codec, either in \meta{} or behind a link.
+
+\paragraph{Link estimates and limits.}
+$B$ and $R$ are either configured or learned from the downloads and round trips that the client reports. Both are single estimates for the whole server, and without them the time targets fall back to the rules. The per-byte costs of the options that stay in the reply are constants that we fitted on our testbed. A blob in \meta{} is base64 in a field that the protocol reserves for metadata. A host that forwards \meta{} to the language model would put that base64 into context, so this option is meant for clients that decode the result before a language model sees it.
+
+\subsection{Size estimation from a sample}
+\label{sec:sample}
+To choose by size, the rules encode the table in every arm in full. With sampling, the server instead sizes a table from a row sample, taken as 16 evenly spaced runs of consecutive rows that are kept in table order, which preserves sorted and repeated runs. Each arm is encoded on half the sample and on all of it, and the size at $n$ rows is the size of the full sample plus the growth per row between the two encodes, times the rows that are left. This separates what grows with the rows from what does not, such as a file footer. The same pass times each arm's encode to give the cost model $e_o$; $d_o$ comes from the per-byte decode constants, and only the chosen arm is then encoded in full. The cost model uses a second sample, of up to 20{,}000 rows, to time encode and decode for the other registered codecs of the chosen container when the default would take more than 20\,ms to cross the link. We bound this trial by a quarter of the default's transfer time, which is the most that another codec could save. Byte payloads are sized in stages. If no codec could repay its compute time on the link, the payload is sent raw and nothing is sampled. Otherwise the server compresses the first 256\,KB with zstd and tries gzip and brotli only when zstd beats raw once its compute time is charged.
+
+\subsection{Cost-based transport encoding}
+\label{sec:transport-codec}
+A result that stays in the reply can still be compressed in the response body, marked with \texttt{Content-Encoding}. This needs neither a descriptor nor a second request, and \system{} can make that choice by the same cost. For each JSON response of 150 bytes or more, the server prices zstd at level 3, brotli at level 5, gzip and no encoding, among the codings that the client accepts. The price is the time to compress and decompress plus the encoded bytes over the link, with sizes taken from the first 256\,KB of the body. This amounts to server-driven content negotiation~\cite{rfc9110} with a cost in place of a static preference order.
+
+\subsection{Gateway for unmodified servers}
+\label{sec:gateway}
+A gateway applies the mechanisms above to servers that we did not write. It connects to upstream MCP servers, offers their tools under their own names and forwards each call. A result at or under the cutoff, as well as any error, goes back as the upstream sent it. In a larger result, each text block over the cutoff, and the structured content if it is over the cutoff, goes through the selection as text or bytes. A text block that is just the structured content serialized is not sent, because the client can reproduce it. Each part that the gateway delivers costs a descriptor in the reply, which is about 1.6\,KB in the selector's own form and under 100 bytes in a slim form.
+
+On the client, the library undoes whatever the server or the gateway chose and hands a table over as an Arrow table or as records. The caller thus sees what the upstream server sent, and JSON in the reply remains the fallback for a client that does not implement the data plane.
+
+\section{Evaluation}
+\label{sec:eval}
+
+We organize the evaluation around four questions, followed by a discussion of limitations (Section~\ref{sec:limits}): (1) Compared to a JSON reply under HTTP compression, does format selection pay off on tables (Section~\ref{sec:eval-tables})? (2) Does it pay off on the results that agents receive from real MCP servers (Section~\ref{sec:eval-agent})? (3) What kind of results does a live agent actually ask for (Section~\ref{sec:eval-live})? (4) What do the cost model and sampled sizes add over the selector's rules (Section~\ref{sec:eval-cost})?
+
+\subsection{Experimental setup}
+\label{sec:setup}
+
+\noindent\textbf{Testbed.}
+We run the server and the client in two containers on one private network. Each shapes its outgoing traffic with Linux \texttt{tc netem}, so TCP slow start, retransmissions and window limits are those of the kernel. The stated delay is applied on both sides, which makes a round trip twice the stated delay, and the rate cap applies in both directions. The containers are separate network stacks inside one Linux virtual machine on one host (an Apple M4 Pro with 14 cores and 48\,GB of memory) rather than separate machines, and there is no competing traffic. Server and client are written in Python; the server serializes JSON replies through \texttt{pydantic\_core}, and the client parses them with the standard library's \texttt{json} module.
+
+\noindent\textbf{Links.}
+We shape three links: LAN (1\,ms, 1{,}000\,Mbit/s), WAN (40\,ms, 50\,Mbit/s) and cellular (80\,ms, 10\,Mbit/s, 0.1\% loss), with round trips of 2\,ms, 80\,ms and 160\,ms. The settings that need the link's speed and round-trip time are configured with these values.
+
+\noindent\textbf{Table workloads.}
+We use three table workloads. (i) BIRD dev~\cite{birdNeurips2023}: the 1{,}534 gold queries, run as written on the server; two exceed the 30\,s query timeout and are excluded, leaving 1{,}532. (ii) TPC-DS \texttt{catalog\_sales} at scale factor 1~\cite{tpcdsSpecV4}: seven slices from 10{,}000 rows of 6 columns to 100{,}000 rows of 34 and 500{,}000 rows of 6, each sent three times and registered again before every call, to keep any call from finding its result already encoded. (iii) The three tables of Raasveldt and M\"uhleisen~\cite{raasveldtHostage2017}: TPC-H \texttt{lineitem} at scale factor 1 (6{,}001{,}215 rows, 16 columns), the ACS PUMS person file of 2023 (3{,}405{,}809 rows, 287 columns) and Airline On-Time for January to March 2022 (1{,}598{,}468 rows, 109 columns). The gold queries serve as a source of realistic result shapes, and their correctness as answers does not enter the measurements.
+
+\noindent\textbf{Agent workloads.}
+We replay published runs of three agent benchmarks that record the full result of every tool call: MCPMark~\cite{mcpmark2025} (127 tasks on five servers, the first run of each of six models), MCP-Atlas~\cite{mcpAtlas2026} (the reference run of each of its 500 public tasks, 36 servers) and DynamicMCPBench~\cite{dynamicMcpBench} (2{,}051 reference traces; the published traces name 123 servers, the paper counts 121). Together they contain 27{,}478 tool calls, which the client makes in order against a gateway whose upstream answers from the recording. The client compares what it gets with the recording.
+
+\noindent\textbf{Settings.}
+We compare the following settings. \emph{JSON, records once}: the records in the reply as compact text and no structured content. \emph{Records twice}: the reply as the MCP Python library sends it. \emph{HTTP zstd} and \emph{HTTP brotli}: the reply compressed whole with zstd at level 3 or brotli at level 5, for a client that asks for that coding. \emph{HTTP encoding by cost}: Section~\ref{sec:transport-codec}. \emph{Selector}: the rules under \texttt{min\_latency} with the link's speed configured and without the inline rule, as in the workshop system. \emph{Cost model}: the delivery cost model with the round-trip time configured as well. For text and bytes it sizes the codecs from a sample. For tables it encodes the arms in full in these runs and uses a row sample only for the codec trial of Section~\ref{sec:sample}. In the table runs, Parquet uses zstd with data-driven per-column encodings (dictionary encoding for low-cardinality columns, delta packing for sorted integers and delta byte arrays for high-cardinality strings, following CodecDB~\cite{codecdb}). For the gateway the baseline is the same gateway \emph{forwarding every result unchanged}, which puts both sides on the same path.
+
+\noindent\textbf{Metrics.}
+We measure seconds per call until the client holds the decoded result: parsed records, or an Arrow table for Parquet and Arrow IPC. For the table workloads the seconds include the query. Bytes are the tool reply plus what the client then downloads, without request bytes and HTTP headers. We report sums over a workload and over its larger results, because the medians are tiny and the savings sit in the tail. We do not measure tokens or task success. We ran BIRD, the large tables and one agent recording three times in each setting, and for these we give medians. Everything else is a single run per setting and is marked as such. Totals of small calls move by about 3\% between sessions on this testbed, and we therefore measured all settings of a BIRD run in one session. Across the three runs, the BIRD total of a setting varies by up to 5 points of the baseline on the LAN, 1 on the WAN and 3 on cellular (10, 1 and 14 for the library's reply). For the large tables the runs of a setting agree within 7\% or 0.1\,s on the LAN and the WAN, but on cellular they differ by up to a factor of 1.6, and we compare cellular medians with that in mind.
+
+\subsection{Tables versus HTTP compression}
+\label{sec:eval-tables}
+
+\paragraph{BIRD dev against JSON sent once.}
+Table~\ref{tab:bird-once} compares the settings against a reply that carries the records once, over three runs, and HTTP compression and the cost model perform the same. At the median, HTTP zstd, HTTP brotli and the cost model are each 0.3\% to 2.3\% faster than the records-once reply on the LAN, 4.4\% to 4.5\% on the WAN and 13.1\% to 14.5\% on cellular. Differences among the three fall within run-to-run spread on the LAN and cellular and under one percentage point on the WAN. By contrast, the selector's rules lag behind all three, running 3\% \emph{slower} than plain JSON on both the LAN and the WAN. Sending records twice via the stock MCP Python library is 16\% to 41\% slower than sending them once, making the cost model 18\% to 37\% faster than the library default; most of that gain comes from avoiding record duplication, which plain records-once JSON also achieves. In terms of wire volume on the WAN, all compressed settings stay close at 7.9\% to 9.3\% of the records-once baseline, with the cost model at the top of that range because base64-encoding blobs in \meta{} trades bytes for a saved round trip.
+
+\begin{table*}[t]
+  \centering
+  \caption{BIRD dev on emulated links against a JSON reply that carries the records once (1{,}532 queries). Seconds summed over the queries, as the median of three runs, with the change against the records-once reply. The last row gives bytes on the wire as a share of the records-once reply (WAN).}
+  \label{tab:bird-once}
+  \small
+  \begin{tabular}{llrrrrrr}
+    \toprule
+    \textbf{Link} & \textbf{Results} & \textbf{JSON, once} & \textbf{Records twice} & \textbf{Once + HTTP zstd} & \textbf{Once + HTTP brotli} & \textbf{Selector} & \textbf{Cost model} \\
+    \midrule
+    LAN & all (1{,}532), s & 33.4 & 47.2 (+41.3\%) & 33.0 ($-$1.3\%) & 33.3 ($-$0.3\%) & 34.5 (+3.2\%) & 32.7 ($-$2.3\%) \\
+    LAN & over 1\,MB (6), s & 2.1 & 10.0 (+385\%) & 1.9 ($-$9\%) & 2.0 ($-$4\%) & 1.2 ($-$42\%) & 1.2 ($-$43\%) \\
+    \midrule
+    WAN & all (1{,}532), s & 163.3 & 189.8 (+16.2\%) & 156.1 ($-$4.5\%) & 155.9 ($-$4.5\%) & 168.3 (+3.0\%) & 156.1 ($-$4.4\%) \\
+    WAN & over 1\,MB (6), s & 7.6 & 23.9 (+213\%) & 3.0 ($-$61\%) & 3.1 ($-$60\%) & 3.4 ($-$56\%) & 2.7 ($-$65\%) \\
+    \midrule
+    Cellular & all (1{,}532), s & 338.3 & 468.3 (+38.4\%) & 289.3 ($-$14.5\%) & 292.7 ($-$13.5\%) & 313.0 ($-$7.5\%) & 294.1 ($-$13.1\%) \\
+    Cellular & over 1\,MB (6), s & 34.8 & 119.1 (+242\%) & 4.7 ($-$86\%) & 7.3 ($-$79\%) & 6.0 ($-$83\%) & 7.2 ($-$79\%) \\
+    \midrule
+    & all, bytes & 45{,}241{,}476 & 268.9\% & 8.6\% & 8.1\% & 7.9\% & 9.3\% \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\paragraph{Breakdown by result size.}
+Of the queries, 1{,}409 have a reply of at most 4\,KB in the records-once setting. Every setting sends these as JSON in the reply, and in the first run their time is the same in every setting to within 2.0\,s on every link. The selector and the cost model keep 1{,}412 of the 1{,}532 results in the reply as JSON, three more than the 1{,}409 because the cutoff applies to the records and not to the whole reply. The difference between the settings is in the other 120. On the WAN, the selector sends 84 of them as compressed JSON, 31 as Parquet and 5 as Arrow IPC, each behind a link. The second request costs more than the smaller payload saves: at the median, the 123 replies over 4\,KB take 29.7\,s under the rules against 24.8\,s as plain JSON and 17.9\,s with HTTP zstd. The cost model makes nearly the same choice of encoding but puts all but one in \meta{}, and with that it is level with the compressed reply (17.7\,s). The six replies over 1\,MB hold 31.4\,MB of the 45.2\,MB. For these the columnar arms lead on the LAN (1.2\,s against 1.9\,s with HTTP zstd). On the WAN and cellular every compressed setting is far ahead of plain JSON, and the order among them is not stable over six results (Figure~\ref{fig:bird-buckets}).
+
+\begin{figure*}[t]
+  \centering
+  \figpage{6}\hfill
+  \figpage{7}\hfill
+  \figpage{8}
+
+  \figpage{9}
+  \caption{BIRD dev, first run: seconds summed over the replies of a size class (size in the records-once setting; number of replies in parentheses). The 1{,}409 replies of at most 4\,KB take the same time in every setting and are omitted, as is the library's reply with the records twice.}
+  \label{fig:bird-buckets}
+\end{figure*}
+
+\paragraph{Large tables.}
+The 21 results of the TPC-DS slices are 840.8\,MB as a records-once reply. Raasveldt and M\"uhleisen evaluated client protocols on three tables~\cite{raasveldtHostage2017}, and we send slices of the same three: 10{,}000 rows of all columns, 100{,}000 rows of 16 columns and 300{,}000 rows of 16 columns. Our copies of ACS and On-Time differ from theirs in size. The tables also differ in what a columnar encoding can gain: \texttt{lineitem} mixes integers, decimals, strings and dates with no nulls, ACS is 263 integer columns out of 287 with 15.2\% nulls, and On-Time has 80 integer columns, 28 string columns and one date column with 9.3\% nulls. Table~\ref{tab:hostage} reports the median time of three runs in the five settings.
+
+On every table and every link the selector delivers an Arrow table faster than the faster HTTP-compressed reply delivers records: by a factor of 25 to 50 on the LAN, about 2.5 to 4 on the WAN and 1.2 to 2 on cellular, and the wide ACS slice behaves like the narrow ones. For TPC-DS, for example, the selector takes 0.5\,s, 10.6\,s and 50.4\,s on the three links against 12.3\,s, 26.9\,s and 83.9\,s. These times measure delivery until the client holds an Arrow table, while the JSON settings end at parsed records. A client that needs records pays for the conversion (last column of Table~\ref{tab:hostage}). With records as the endpoint on both sides, the selector is still ahead on every table and link, by a factor of 2.5 to 7 on the LAN, about 2 to 3 on the WAN and 1.1 to 1.9 on cellular. Wire bytes are closer than latency: for TPC-DS the selector sends 3.7\% to 3.8\% of the records-once reply against 6.2\% to 7.4\%, and for On-Time, whose columns repeat, Parquet is 1.9\% and brotli over JSON 2.0\%. Even then, the brotli reply takes 17.1\,s on the WAN against 4.6\,s for Parquet because JSON must still be serialized and parsed. The speedup is largest on the LAN, where JSON serialization and parsing dominate total time, and narrows on slower links once HTTP compression removes most of the transfer overhead.
+
+The cost model sends these results almost as the rules do. It is within 0.1\,s of the rules on the LAN, 0.2\,s to 0.7\,s behind them on the WAN and within the spread of the runs on cellular. The time that the cost model loses on the WAN goes into its trial of table codecs (Section~\ref{sec:sample}).
+
+\begin{table}[t]
+  \centering
+  \caption{The TPC-DS slices and the three tables of Raasveldt and M\"uhleisen~\cite{raasveldtHostage2017} on emulated links (median of three runs): seconds summed over the results of a table (21 for TPC-DS, nine for each of the others). \emph{Once} is the records-once reply, and \emph{zstd} and \emph{brotli} are that reply under HTTP compression; these three end at parsed records. \emph{Sel.} is the selector and \emph{Model} the cost model, both ending at an Arrow table. \emph{Rec.} is the selector when the client converts that table to records.}
+  \label{tab:hostage}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{llrrrrrr}
+    \toprule
+    \textbf{Link} & \textbf{Table} & \textbf{Once} & \textbf{zstd} & \textbf{brotli} & \textbf{Sel.} & \textbf{Model} & \textbf{Rec.} \\
+    \midrule
+    LAN & TPC-DS & 17.9 & 12.3 & 15.5 & 0.5 & 0.5 & 4.1 \\
+    LAN & lineitem & 15.4 & 12.5 & 15.5 & 0.5 & 0.6 & 5.1 \\
+    LAN & ACS & 13.9 & 10.9 & 12.4 & 0.2 & 0.2 & 1.6 \\
+    LAN & On-Time & 14.7 & 10.4 & 11.8 & 0.2 & 0.2 & 2.1 \\
+    \midrule
+    WAN & TPC-DS & 153.3 & 26.9 & 29.5 & 10.6 & 10.8 & 14.3 \\
+    WAN & lineitem & 100.3 & 25.3 & 26.5 & 9.2 & 9.9 & 13.9 \\
+    WAN & ACS & 80.2 & 18.0 & 19.4 & 4.3 & 4.8 & 5.7 \\
+    WAN & On-Time & 109.6 & 15.5 & 17.1 & 4.6 & 5.0 & 6.6 \\
+    \midrule
+    Cellular & TPC-DS & 1095.6 & 85.4 & 83.9 & 50.4 & 56.2 & 54.2 \\
+    Cellular & lineitem & 679.1 & 78.6 & 70.9 & 48.0 & 47.0 & 52.5 \\
+    Cellular & ACS & 552.3 & 42.5 & 37.8 & 18.8 & 18.2 & 20.3 \\
+    Cellular & On-Time & 839.8 & 31.2 & 28.1 & 22.7 & 17.9 & 24.6 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Agent traffic through the gateway}
+\label{sec:eval-agent}
+
+\paragraph{Bytes.}
+On all eight recordings, every result came back identical to the recording. Between 19\% and 34\% of the calls are over the cutoff, and they hold 92\% to 97\% of the bytes. The gateway sends 12.9\% to 23.6\% of what forwarding unchanged sends (Table~\ref{tab:gateway-bytes}), but HTTP compression of the unchanged results sends less on every recording: 9.7\% to 17.6\% with brotli and 11.1\% to 19.2\% with zstd. In DynamicMCPBench, the largest single reduction comes from deduplication rather than compression: 443 results carry the same payload twice, as both text and structured content, accounting for 77.6\% of the benchmark's bytes, and sending each value once cuts them to 2.7\% of their original size. The gap to HTTP compression has two causes. The gateway forwards results at or under the cutoff unchanged, while HTTP compression covers them as well, and each result that the gateway does send costs a descriptor of about 1.6\,KB. The slim gateway closes most of the gap. It sends 10.7\% to 20.0\%, which is under HTTP zstd on six of the eight recordings and level on one, and over HTTP brotli on all eight.
+
+\begin{table}[t]
+  \centering
+  \caption{Recorded agent runs: bytes on the wire as a share of forwarding every result unchanged. The six MCPMark rows are six models on the same tasks.}
+  \label{tab:gateway-bytes}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    & & \textbf{Unchanged} & \multicolumn{2}{c}{\textbf{HTTP}} & \multicolumn{2}{c}{\textbf{Gateway}} \\
+    \cmidrule(lr){4-5}\cmidrule(lr){6-7}
+    \textbf{Recording} & \textbf{Calls} & \textbf{(MB)} & zstd & brotli & full & slim \\
+    \midrule
+    Claude Sonnet 4 & 2{,}265 & 25.7 & 16.3\% & 14.5\% & 20.7\% & 16.2\% \\
+    DeepSeek Chat & 2{,}488 & 21.1 & 18.2\% & 16.2\% & 23.6\% & 18.1\% \\
+    Gemini 2.5 Pro & 1{,}375 & 25.5 & 12.8\% & 11.0\% & 14.2\% & 11.7\% \\
+    Grok 4 & 2{,}311 & 29.5 & 15.7\% & 14.0\% & 20.4\% & 15.2\% \\
+    o3 & 1{,}876 & 24.1 & 15.1\% & 13.5\% & 18.7\% & 15.1\% \\
+    Qwen 3 Max & 2{,}783 & 29.0 & 15.1\% & 13.2\% & 20.3\% & 14.8\% \\
+    \midrule
+    MCP-Atlas & 2{,}423 & 47.2 & 19.2\% & 17.6\% & 22.5\% & 20.0\% \\
+    DynamicMCPBench & 11{,}957 & 247.7 & 11.1\% & 9.7\% & 12.9\% & 10.7\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Time.}
+For MCPMark with Claude Sonnet~4 we compare the gateway with HTTP compression over three runs, against forwarding unchanged, which takes 9.6\,s, 201.8\,s and 431.5\,s on the three links. Under the selector's rules alone the gateway is slower than forwarding unchanged on every link, because each of the 608 results over the cutoff costs a second request and most of them are small (Section~\ref{sec:eval-cost}). The cost model never sent one of these results behind a link; it carried them compressed in the reply's \meta{}. We compare this setting, with the full and with the slim descriptor, with HTTP compression. Across all calls on the WAN and cellular, both gateway configurations match HTTP compression within run-to-run variance. Every median is 1.5\% to 1.7\% faster than forwarding unchanged on the WAN and 6.6\% to 8.0\% faster on cellular, and the three runs of one setting spread as far as the settings differ. On the LAN HTTP compression is slightly ahead: HTTP zstd and HTTP brotli are 0.6\% and 1.8\% slower than forwarding unchanged, and the two gateway settings 2.1\% and 4.5\%. When the \texttt{Content-Encoding} is chosen by cost, it follows the link. For MCPMark's 2{,}265 replies it is zstd for 1{,}735 and none for 530 on the LAN, and brotli for 1{,}975 on cellular. A fixed codec is wrong only for large results on a fast link. For the 53 results over 64\,KB on the LAN, brotli is 3.1\% faster than forwarding unchanged, while zstd and the encoding by cost are 16.7\% and 16.5\% faster. The other recordings, which we replayed once per setting, show the same pattern. One caveat favors HTTP compression in these measurements: using zstd or brotli requires modifying the MCP Python client just as the gateway does, because the stock client advertises only gzip and deflate, and gzip is the slowest of the three codecs on the LAN.
+
+\subsection{Live agent run}
+\label{sec:eval-live}
+
+The table workloads run gold queries, and the recordings replay what agents asked servers that are mostly not databases. Neither tells us what a model asks a SQL tool for. We therefore let a model answer the BIRD dev questions live. We give Gemini 2.5 Flash the question and one tool that runs a SQLite query on the server. Every result reaches the client through the selector, and the model is shown the first rows. The model may call the tool again when a query fails or its result does not answer the question.
+
+\begin{table}[t]
+  \centering
+  \caption{A live run: Gemini 2.5 Flash answers the BIRD dev questions through the server's SQL tool. $^{*}$One gold query did not finish within 60\,s and is not counted.}
+  \label{tab:live}
+  \small
+  \begin{tabular}{lr}
+    \toprule
+    Questions & 1{,}534 \\
+    Last result equals the gold query's$^{*}$ & 879 of 1{,}533 (57.3\%) \\
+    Calls to the model & 3{,}331 (2.17 per question) \\
+    Tool calls that returned a result & 1{,}428 \\
+    Tool calls that failed & 464 \\
+    Rows per result: median & 1 \\
+    Rows per result: 90th and 99th percentile & 11 and 96 \\
+    Rows per result: largest & 226 \\
+    Results of more than 1{,}000 rows & 0 \\
+    Model seconds: total, median per question & 3{,}526, 1.07 \\
+    Tokens: prompt, completion & 3{,}863{,}767, 154{,}986 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:live} summarizes the run. The model worked through all 1{,}534 questions with 2.17 calls per question, and its last result equals the gold query's for 57.3\%. Its 1{,}428 results have a median of 1 row, a 99th percentile of 96 rows and a largest of 226 rows, and the selector sent every one of them as JSON in the reply. The gold queries of the same questions return tables of up to several megabytes, but the model does not ask for them. Instead, it aggregates, filters and limits until the answer is a few rows.
+
+We then replayed the model's own calls on the emulated links in six settings, in a single run per link. No setting differs from the records sent once by more than 2.5\% on any link, which is within the variation between repeated runs of small calls. Across the run, records-once replies total 447{,}441 bytes. The library's reply is 229.3\% of that, the compressed replies 58.7\% and 57.6\%, and the selector and the cost model 165.7\%, because they leave every result in the reply and their reply carries an envelope around the records. Delivery accounts for 0.8\% of the run's time on the LAN, 3.9\% on the WAN and 6.9\% on cellular, and the rest is spent in the model.
+
+Because question-answering queries return small tables, inline JSON remains the best delivery path for the model's own calls; the selector leaves every result in the reply, where its envelope adds bytes without measurable latency overhead. The columnar gains in Section~\ref{sec:eval-tables} instead apply to large tables moved between applications, such as data exports, program-consumed results, or dataframes.
+
+\subsection{Cost model and sampled sizes}
+\label{sec:eval-cost}
+
+\paragraph{Ablation.}
+Table~\ref{tab:ablation} takes the gateway on MCPMark with Claude Sonnet~4 from the selector's rules to the cost model with sampled sizes, one step at a time and in a single run per setting. The rules alone are 27\%, 24\% and 14\% slower than forwarding unchanged on the three links, because every result over the cutoff costs a second request. Carrying small blobs in the reply removes that request and accounts for nearly all of the gain on the WAN and cellular. The remaining steps change the WAN and cellular totals by at most two percentage points, within run-to-run variation. On the LAN, sizing overhead dominates: compressing each large result with every codec leaves the gateway 8\% slower than forwarding unchanged under both the rules and the cost model, while sampled sizes cut that overhead to 2\%. Once the separate inline rule is enabled and configured by hand, the rules reach the same latency as the cost model; the cost model arrives at the same choices automatically from one score, without separate thresholds or the 14\% to 27\% slowdown of the default rules. The table workloads are consistent with this. On BIRD, where results of a few kilobytes to a megabyte are common, the cost model is ahead of the selector on every link because it saves them a round trip (Table~\ref{tab:bird-once}); the selector runs without the inline rule there, which would save the same round trip. On the large tables, where the round trip is a small part of the time, it is level with the rules or slightly behind them (Table~\ref{tab:hostage}).
+
+\begin{table}[t]
+  \centering
+  \caption{From the selector's rules to the cost model, one step at a time: the gateway on MCPMark with Claude Sonnet~4 (2{,}265 calls, one run per setting; the three-run median of forwarding unchanged on the LAN is 9.6\,s). Seconds over all calls, with the change against forwarding every result unchanged.}
+  \label{tab:ablation}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lrrr}
+    \toprule
+    \textbf{Setting} & \textbf{LAN} & \textbf{WAN} & \textbf{Cellular} \\
+    \midrule
+    Forwarded unchanged & 9.3 & 201.8 & 431.5 \\
+    \midrule
+    Rules & 11.7 (+27\%) & 250.2 (+24\%) & 489.9 (+14\%) \\
+    \quad + inline rule & 10.0 (+8\%) & 199.7 ($-$1\%) & 402.2 ($-$7\%) \\
+    \quad + sampled sizes & 9.5 (+2\%) & 199.3 ($-$1\%) & 397.3 ($-$8\%) \\
+    \midrule
+    Cost model, exact sizes & 10.0 (+8\%) & 196.0 ($-$3\%) & 400.6 ($-$7\%) \\
+    \quad + sampled sizes & 9.4 (+2\%) & 195.6 ($-$3\%) & 391.5 ($-$9\%) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Scaling with table size.}
+For one table of mixed columns at 100 to 25{,}600 rows (13\,KB to 3.4\,MB of JSON), the cost model takes one round trip off every size on the WAN (Figure~\ref{fig:cost-rows}). This cuts the time from 170\,ms to 87\,ms at 100 rows, from 194\,ms to 119\,ms (39\% less) at 6{,}400 rows, and from 289\,ms to 233\,ms at 25{,}600 rows. On the LAN the cost model matches the rules at the largest table (15\,ms against 14\,ms, down from 141\,ms for JSON) and avoids the link round trip on smaller ones. On cellular, it cuts 100 rows from 331\,ms to 172\,ms, though packet loss makes the larger runs noisy. At 6{,}400 and 25{,}600 rows, keeping the Parquet blob in \meta{} no longer beats a link (739\,ms and 1{,}303\,ms against 660\,ms and 1{,}296\,ms for the rules). At this size and speed the base64 expansion in the reply costs as much as the round trip it saves, and the cost model underestimates that cost. Compared to the rules with an inline rule switched on and the round-trip time configured by hand, the cost model chooses the same arm and transport in every cell and is no faster, which agrees with Table~\ref{tab:ablation}.
+
+\begin{figure*}[t]
+  \centering
+  \figpage{10}\hfill
+  \figpage{11}\hfill
+  \figpage{12}
+  \caption{One table of mixed columns at five sizes: milliseconds per result as JSON in the reply, under the selector's rules and under the cost model with the link configured.}
+  \label{fig:cost-rows}
+\end{figure*}
+
+\paragraph{Sampled sizes.}
+On every BIRD dev result with more rows than the sample, three slices of TPC-DS and four generated tables, a sample of 2{,}000 rows picks the arm that full encoding picks in 191 of 196 choices, at a median size error of 3.5\%, and sizing takes about a tenth of the time. This agreement is measured offline, because the table workloads of Section~\ref{sec:eval-tables} ran with full encodes. A sample of 500 rows is not enough: 34 of the 292 choices on results with more rows than that sample then differ. The five misses are close calls between arms within a few percent, plus two tables under \texttt{min\_latency} at 1{,}000\,Mbit/s where the arm picked is 43\% and 55\% larger. The saving in time shows where sizing is expensive and the link is fast, which is the LAN column of Table~\ref{tab:ablation}. Over a WAN or a slower link it is lost in the transfer.
+
+\subsection{Limitations}
+\label{sec:limits}
+\textbf{Testbed.} We emulate every link with \texttt{tc netem} between two containers on one host, so there is no competing traffic, no real WAN path and no second machine. The cellular profile also loses packets, and its runs vary. Server and client are Python, and a faster JSON implementation would narrow the gap between JSON and the columnar arms on the LAN.
+
+\textbf{Workloads and runs.} To compare transport settings on identical tool outputs, we replayed recorded agent traces through the gateway rather than calling live upstream servers; upstream server latency is therefore excluded, and we check exact payload fidelity rather than task success. Our live run covers one model, prompt and benchmark, and an agent prompted to export data may request larger tables; similarly, Toucan represents one public corpus rather than all MCP deployments. We ran three repeats for BIRD, the large tables and one MCPMark recording, and single runs for the remaining recordings; where repeats exist, run-to-run spread is two to three percentage points, so we do not interpret smaller gaps. All latency measurements stop once the client holds the decoded data and do not count model token processing.
+
+\textbf{Cost model.} All experiments configure link bandwidth and round-trip time directly rather than using online estimates, rely on testbed-fitted per-byte constants for inline options, maintain one link estimate per server, and keep a fixed 4{,}096-byte bypass cutoff. Our evaluation measures end-to-end latency directly and leaves out comparisons against predicted model times, fixed-threshold heuristics, or an oracle selector, as well as the streaming arm and time-to-first-rows target. Because the table workloads ran with full encodes, table sampling is evaluated only for choice agreement offline, and only the Python server implements the full cost model and gateway.
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Result-set serialization and client protocols.}
+Raasveldt and M\"uhleisen measured the cost of result-set serialization in the client protocols of major database systems, proposed a columnar, chunked wire format, and showed that whether to compress flips with the link~\cite{raasveldtHostage2017}. Unlike their redesigned protocol, we keep the existing one and select per result among several encodings and delivery paths. ConnectorX removes client-side deserialization cost when loading query results into dataframes~\cite{connectorx2022}, which is the reason our cost model has a decode term. Ahmad et al.\ benchmark Arrow Flight on fast datacenter links~\cite{arrowFlightBench2022}. Our links include a WAN and a cellular profile, on which round trips and bandwidth decide. The closest work in data management is XDBC~\cite{xdbc2025}, in which an optimizer picks the format, compression and parallelism of a transfer for the workload and environment. XDBC targets bulk transfer of megabytes to gigabytes between systems with its own client and server. It has no reply that can carry the data inline and no round-trip term. For tool results of kilobytes to megabytes, the main decision is whether a result travels in the reply or behind a link.
+
+\paragraph{Encoding selection and adaptive compression.}
+Evaluations of Parquet, ORC and Arrow as storage formats~\cite{zengColumnar2023,liuOpenFormats2023,liuDataFormatsVldbj} supply the trade-off between compression ratio and transcoding cost that our model prices per result. Choosing an encoding from the data is established: CodecDB learns it per column~\cite{codecdb}, AdaEdge selects compression online with a bandit~\cite{adaedge}, and CompressStreamDB selects a compression method for a stream with a cost model~\cite{compressStreamDb2023}. Our sampler follows the sample-then-choose pattern of BtrBlocks, which chooses an encoding per block from a sample~\cite{btrblocks2023}. We choose for one request and its response on a given link, and among delivery paths as well as encodings. AdOC adapts the compression level to the network and CPU~\cite{adoc2002}. ACE forecasts the performance of a compressed and an uncompressed transfer to decide whether and how to compress each block of a stream~\cite{ace2006}; our transport encoding applies this idea to one HTTP response. HTTP itself defines content codings and proactive negotiation~\cite{rfc9110}. These are the baseline of this paper, and we find them to be enough on agent traffic.
+
+\paragraph{MCP proposals and measurements.}
+The draft files extension~\cite{mcpFilesExtension} and the dual response of Frees~\cite{freesResourceLink2025} both state the control and data split that the workshop version of \system{} also used. Neither chooses a format or a compression, prices the link, or reports an evaluation. The discussions of structured content~\cite{mcpSep1624,mcpSep2200,mcpSep3279} and of a tabular output standard~\cite{mcpDiscussion930} show that sending the records once is under active discussion in the MCP project. We include the records-once baseline to match that discussion rather than as a separate contribution. On the measurement side, Guo et al.\ measure the MCP ecosystem~\cite{guoMcpEcosystem2025}, Petrova et al.\ report from a deployed MCP middleware that agents do not request a second chunk of a large result~\cite{petrovaPaginate2026}, and Labate et al.\ keep large tool outputs behind pointers to keep them out of the model's context~\cite{labateContext2025}. Those approaches reduce what enters the model's context in tokens, while \system{} reduces the wire bytes and transfer latency of the full result. Code-execution workflows with MCP~\cite{anthropicCodeExec2025,cloudflareCodeMode2025}, where a program consumes the full tool output directly, are the main setting where columnar delivery helps.
+
+\section{Conclusion}
+\label{sec:conclude}
+
+We presented \system{}, which turns the delivery of an MCP tool result into a single cost-based decision covering both encoding and transport: in the reply, in the result's metadata, behind a link, or as a chunk stream. Pricing each option by round trips, transfer, encode and decode time eliminates the extra-round-trip slowdowns of rule-based link selection and matches hand-configured rules with one score. Against practical baselines of records-once JSON and HTTP compression, columnar format selection delivers large speedups on big tables by avoiding JSON serialization and parsing altogether, while leaving small results in the reply without overhead. On BIRD-sized tables and today's agent traces, where a live model asking SQL questions receives a median of one row, HTTP compression of a records-once reply achieves comparable latency and wire bytes without changing the payload format.
+
+Together, these findings clarify where MCP transport engineering should focus. Format selection belongs on the large tables that applications, data exports and code-executing agents move through MCP. For everyday small tool results, two simpler practices suffice: emit records once instead of duplicating them in text and structured content, and apply link-appropriate HTTP content coding, which could be recommended directly in the MCP transport specification.
+
+\begin{acks}
+This work was supported by the Department of Computer Science at Purdue University.
+\end{acks}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

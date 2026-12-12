@@ -12,7 +12,7 @@ Repository: https://github.com/ethanling123/TransForm
 | `client/` | Python client that speaks the control plane and fetches from the data plane |
 | `benchmarks/` | Workload drivers, the emulated-link setup, the analysis scripts and the run scripts. Its README gives the commands for each experiment |
 | `DATA.md` | Where each dataset comes from and where the scripts expect it |
-| `novas-workshop/` | Source of the earlier workshop paper that this work extends |
+| `paper/` | Camera-ready paper source (`main.tex`, `references.bib`, `figures/`) |
 
 ## Setup
 
@@ -61,6 +61,12 @@ Fetch the data first (`DATA.md`). Each experiment has a run script that writes C
 
 Measurements are not in the repository. The numbers in the paper come from one host (Apple M4 Pro, 14 cores, 48 GB) and will differ on other hardware.
 
-## Workshop paper
+## Paper
 
-`novas-workshop/main.tex` is the workshop paper, "TransForm: Dynamic Format Selection for MCP Tool Outputs in Agentic Data Systems" (Mukkera and Liu, NOVAS at VLDB 2026). Build it with `cd novas-workshop && latexmk -pdf main.tex`. The Java server that the workshop paper also evaluated is not part of this repository any more; it is in the history up to commit `a74b446`.
+`paper/main.tex` is the paper, "TransForm: Choosing How MCP Tool Results Travel, per Result and per Link" (Ling and Liu). It extends the NOVAS workshop version by Mukkera and Liu (cited as `transformNovas2026` in `references.bib`). Build with [Tectonic](https://tectonic-typesetting.github.io/):
+
+```bash
+cd paper && tectonic -o figures figures/figures.tex && tectonic main.tex
+```
+
+Figures are included from `figures/figures.pdf` (12 pages, one figure per page). Built `paper/*.pdf` files stay local via `.gitignore`, while `figures/figures.pdf` is tracked so `main.tex` can be compiled directly without rebuilding TikZ.

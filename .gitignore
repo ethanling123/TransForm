@@ -21,20 +21,13 @@ results/
 *.parquet
 
 # LaTeX build output
-novas-workshop/*.aux
-novas-workshop/*.bbl
-novas-workshop/*.blg
-novas-workshop/*.fdb_latexmk
-novas-workshop/*.fls
-novas-workshop/*.log
-novas-workshop/*.out
-novas-workshop/*.pdf
-novas-workshop/*.synctex.gz
-novas-workshop/comment.cut
-
-# Kept local
-docs/
-REPORT.md
-benchmarks/analysis/report.py
-novas-workshop/full_draft.tex
-novas-workshop/ref_full_draft.bib
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.out
+paper/*.pdf
+paper/*.synctex.gz
+paper/comment.cut
