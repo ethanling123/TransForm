@@ -7,17 +7,15 @@ codecs the client accepts and sending the body as it is, by the same score as th
 compression plus decompression time plus the bytes over the link, with sizes estimated from the first 256 KB. The link
 speed is the configured one or what clients reported (FORMAT_LATENCY_NETWORK_MBPS, link_estimator); with no link known,
 auto takes zstd.
-
-This module does not import ``server_app``; the server adds `Compress` to its middleware.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Iterable, Optional, Tuple
 
 import cost_model
-from format_selector import _get_network_mbps
+import settings
+from format_selector import network_mbps
 
 # Content-Encoding token -> the arm of cost_model.CODECS with the same codec and level
 ARMS = {"zstd": "zstd_blob", "gzip": "gzip_blob", "br": "brotli_blob"}
@@ -27,8 +25,7 @@ AUTO_MINIMUM_BYTES = 150
 
 def mode() -> str:
     """'' (off), 'auto', or one of the tokens of ARMS."""
-    value = os.environ.get("FORMAT_TRANSPORT_CODEC", "").strip().lower()
-    return value if value == "auto" or value in ARMS else ""
+    return settings.env_choice("FORMAT_TRANSPORT_CODEC", ("auto", *ARMS), "")
 
 
 def choose(body: bytes, accepted: Iterable[str], mbps: float) -> Tuple[str, Optional[bytes]]:
@@ -94,7 +91,7 @@ class Compress:
                 return
             body, headers = b"".join(chunks), list(start["headers"])
             if chosen == "auto":
-                encoding, packed = choose(body, accepted, _get_network_mbps())
+                encoding, packed = choose(body, accepted, network_mbps())
             else:
                 encoding, packed = (chosen, None) if len(body) >= MINIMUM_BYTES else ("", None)
             if encoding:

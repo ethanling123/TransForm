@@ -6,4 +6,3 @@ pyarrow==25.0.1
 starlette==1.7.0
 uvicorn==0.54.0
 httpx==0.28.1
-pyinstrument==5.1.3

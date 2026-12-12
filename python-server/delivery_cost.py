@@ -17,18 +17,16 @@ selector's rules.
 
 Text and other bytes (`text_options`) are priced the same way: the text itself in the tool result, or the payload raw,
 gzip, zstd or brotli in `_meta` or behind a link.
-
-This module does not import ``server_app``; the server calls into it.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import cost_model
-from format_selector import OptimizationTarget, _decode_ns_per_byte
+import settings
+from format_selector import OptimizationTarget, decode_ns_per_byte
 
 BASE64 = 4.0 / 3.0
 # Bytes besides the payload (estimates): a blob arm's descriptor in the tool result, which an inline blob still carries;
@@ -53,20 +51,13 @@ RANK = {"inline": 0, "inline_meta": 1, "link": 2, "stream": 3}
 
 
 def enabled() -> bool:
-    return os.environ.get("FORMAT_DELIVERY_COST", "").strip().lower() in ("1", "true", "yes")
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return max(0.0, float(os.environ.get(name, "").strip() or default))
-    except ValueError:
-        return default
+    return settings.env_flag("FORMAT_DELIVERY_COST")
 
 
 def descriptor_bytes() -> int:
     """FORMAT_DELIVERY_DESCRIPTOR_BYTES: what a blob arm's descriptor adds to the tool result (default DESCRIPTOR_BYTES;
     the gateway's slim form, TRANSFORM_GATEWAY_SLIM, is about 100)."""
-    return int(_env_float("FORMAT_DELIVERY_DESCRIPTOR_BYTES", DESCRIPTOR_BYTES))
+    return int(settings.env_float("FORMAT_DELIVERY_DESCRIPTOR_BYTES", DESCRIPTOR_BYTES, minimum=0.0))
 
 
 def link_overhead_bytes() -> int:
@@ -79,7 +70,7 @@ def meta_overhead_bytes() -> int:
 
 def inline_max_bytes() -> int:
     """FORMAT_DELIVERY_INLINE_MAX_BYTES: no inline option may put more than this in a tool result (default 1 MB)."""
-    return int(_env_float("FORMAT_DELIVERY_INLINE_MAX_BYTES", 1_000_000))
+    return int(settings.env_float("FORMAT_DELIVERY_INLINE_MAX_BYTES", 1_000_000, minimum=0.0))
 
 
 @dataclass(frozen=True)
@@ -93,8 +84,8 @@ class Option:
 
 def _decode_s(arm: str, encoded_bytes: int, json_bytes: int) -> float:
     if arm == "json_zstd_blob":  # the client parses the whole JSON after decompressing
-        return json_bytes * _decode_ns_per_byte("json") / 1e9
-    return encoded_bytes * _decode_ns_per_byte(arm) / 1e9
+        return json_bytes * decode_ns_per_byte("json") / 1e9
+    return encoded_bytes * decode_ns_per_byte(arm) / 1e9
 
 
 def options(hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -> List[Option]:
@@ -105,12 +96,10 @@ def options(hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -
     cap = inline_max_bytes()
     json_bytes = int(hints["json_bytes"])
     encode_s = hints.get("encode_s") or {}
-    json_ns = _env_float("FORMAT_DELIVERY_INLINE_JSON_NS_PER_BYTE", INLINE_JSON_NS_PER_BYTE)
-    meta_ns = _env_float("FORMAT_DELIVERY_INLINE_META_NS_PER_BYTE", INLINE_META_NS_PER_BYTE)
 
     out: List[Option] = []
     if json_bytes <= cap:
-        seconds = tx(json_bytes) + json_bytes * json_ns / 1e9
+        seconds = tx(json_bytes) + json_bytes * INLINE_JSON_NS_PER_BYTE / 1e9
         out.append(Option("json", "inline", json_bytes, seconds, seconds))
     for arm, key in BLOBS:
         if hints.get(key) is None:
@@ -121,7 +110,7 @@ def options(hints: Dict[str, Any], mbps: float, rtt_s: float, n_rows: int = 0) -
         out.append(Option(arm, "link", size + link_overhead_bytes(), seconds, seconds))
         inline_size = int(size * BASE64) + meta_overhead_bytes()
         if inline_size <= cap:
-            seconds = tx(inline_size) + inline_size * meta_ns / 1e9 + work
+            seconds = tx(inline_size) + inline_size * INLINE_META_NS_PER_BYTE / 1e9 + work
             out.append(Option(arm, "inline_meta", inline_size, seconds, seconds))
     chunk_rows = int(hints.get("stream_chunk_rows") or 0)
     for arm, first_key, blob_key, blob in STREAMS:
@@ -149,8 +138,6 @@ def text_options(hints: Dict[str, Any], mbps: float, rtt_s: float) -> List[Optio
     cap = inline_max_bytes()
     raw_bytes = int(hints["raw_bytes"])
     compute = hints.get("compute_s")
-    text_ns = _env_float("FORMAT_DELIVERY_INLINE_TEXT_NS_PER_BYTE", INLINE_TEXT_NS_PER_BYTE)
-    meta_ns = _env_float("FORMAT_DELIVERY_INLINE_META_NS_PER_BYTE", INLINE_META_NS_PER_BYTE)
 
     def work(arm: str) -> float:
         if compute is not None:
@@ -159,7 +146,7 @@ def text_options(hints: Dict[str, Any], mbps: float, rtt_s: float) -> List[Optio
 
     out: List[Option] = []
     if hints.get("text_inline_bytes") is not None and raw_bytes <= cap:
-        seconds = tx(raw_bytes + TEXT_INLINE_OVERHEAD_BYTES) + raw_bytes * text_ns / 1e9
+        seconds = tx(raw_bytes + TEXT_INLINE_OVERHEAD_BYTES) + raw_bytes * INLINE_TEXT_NS_PER_BYTE / 1e9
         out.append(Option("text_inline", "inline", raw_bytes + TEXT_INLINE_OVERHEAD_BYTES, seconds, seconds))
     for arm, key in TEXT_ARMS:
         if hints.get(key) is None:
@@ -169,7 +156,7 @@ def text_options(hints: Dict[str, Any], mbps: float, rtt_s: float) -> List[Optio
         out.append(Option(arm, "link", size + link_overhead_bytes(), seconds, seconds))
         inline_size = int(size * BASE64) + meta_overhead_bytes()
         if inline_size <= cap:
-            seconds = tx(inline_size) + inline_size * meta_ns / 1e9 + work(arm)
+            seconds = tx(inline_size) + inline_size * INLINE_META_NS_PER_BYTE / 1e9 + work(arm)
             out.append(Option(arm, "inline_meta", inline_size, seconds, seconds))
     return out
 

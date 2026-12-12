@@ -54,20 +54,22 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def collect(S, client) -> dict:
+def collect(client) -> dict:
+    import tools
+
     out: dict = {}
     reg = client.post("/materialized", content=fixture_parquet(), headers={"Content-Type": "application/octet-stream"})
     rid = reg.json()["result_id"]
     for encoding in ("default", "data_driven"):
-        desc = S.large_parquet_blob(0, 0, encoding_strategy=encoding, result_id=rid).structured_content
+        desc = tools.large_parquet_blob(0, 0, encoding_strategy=encoding, result_id=rid).structured_content
         out[f"parquet_blob/{encoding}"] = digest(client.get(desc["url"].replace("http://localhost:8000", "")).content)
     for comp in ("none", "lz4", "zstd"):
-        desc = S.large_arrow_ipc_blob(0, 0, ipc_compression=comp, result_id=rid).structured_content
+        desc = tools.large_arrow_ipc_blob(0, 0, ipc_compression=comp, result_id=rid).structured_content
         out[f"arrow_ipc_blob/{comp}"] = digest(client.get(desc["url"].replace("http://localhost:8000", "")).content)
-    for tool, key in ((S.large_parquet_stream, "parquet_stream"), (S.large_arrow_ipc_stream, "arrow_ipc_stream")):
+    for tool, key in ((tools.large_parquet_stream, "parquet_stream"), (tools.large_arrow_ipc_stream, "arrow_ipc_stream")):
         desc = tool(0, 0, rows_per_chunk=1000, result_id=rid).structured_content
         out[key] = digest(client.get(desc["url"].replace("http://localhost:8000", "")).content)
-    out["json"] = digest(json.dumps(S.large_json(0, 0, result_id=rid), sort_keys=True, default=str).encode())
+    out["json"] = digest(json.dumps(tools.large_json(0, 0, result_id=rid), sort_keys=True, default=str).encode())
 
     text = fixture_text()
     rid = client.post("/materialized-raw", content=text, headers={"Content-Type": "text/csv"}).json()["result_id"]
@@ -83,7 +85,7 @@ if __name__ == "__main__":
     import server_app as S
 
     with TestClient(S.app) as client:
-        result = collect(S, client)
+        result = collect(client)
     if "--write" in sys.argv:
         GOLDEN.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
     print(json.dumps(result, indent=1, sort_keys=True))

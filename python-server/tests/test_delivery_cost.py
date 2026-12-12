@@ -26,14 +26,16 @@ import httpx  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
+import delivery  # noqa: E402
 import delivery_cost as D  # noqa: E402
+import results  # noqa: E402
 import server_app as S  # noqa: E402
 import shared  # noqa: E402
+import tools  # noqa: E402
 from client import mcp_client  # noqa: E402
 from format_selector import OptimizationTarget as T  # noqa: E402
 
-FLAGS = ("FORMAT_DELIVERY_INLINE_MAX_BYTES", "FORMAT_DELIVERY_INLINE_JSON_NS_PER_BYTE", "FORMAT_DELIVERY_INLINE_META_NS_PER_BYTE",
-         "FORMAT_DELIVERY_INLINE_TEXT_NS_PER_BYTE")
+FLAGS = ("FORMAT_DELIVERY_INLINE_MAX_BYTES",)
 WAN = {"mbps": 50.0, "rtt_s": 0.080}
 LAN = {"mbps": 1000.0, "rtt_s": 0.002}
 
@@ -180,7 +182,7 @@ class DeliveryCostInTheServer(unittest.TestCase):
         return self.client.post("/materialized", content=buf.getvalue(), headers={"Content-Type": "application/octet-stream"}).json()["result_id"]
 
     def auto(self, n: int, target: str = "min_latency"):
-        return S.large_result_auto(0, 0, result_id=self.register(n), optimization_target=target)
+        return tools.large_result_auto(0, 0, result_id=self.register(n), optimization_target=target)
 
     def link(self, mbps: str, rtt_ms: str):
         os.environ.update(FORMAT_DELIVERY_COST="1", FORMAT_LATENCY_NETWORK_MBPS=mbps, FORMAT_LATENCY_RTT_MS=rtt_ms)
@@ -208,7 +210,7 @@ class DeliveryCostInTheServer(unittest.TestCase):
 
     def test_first_rows_on_a_slow_link_streams_a_table_of_many_chunks(self):
         self.link("10", "160")
-        out = S.large_result_auto(0, 0, result_id=self.register(60_000), optimization_target="min_time_to_first_rows", rows_per_chunk=2_000)
+        out = tools.large_result_auto(0, 0, result_id=self.register(60_000), optimization_target="min_time_to_first_rows", rows_per_chunk=2_000)
         self.assertTrue(out.structured_content["chosen_format"].endswith("_stream"))
 
     def test_without_a_round_trip_time_the_time_targets_keep_the_old_rules(self):
@@ -217,7 +219,7 @@ class DeliveryCostInTheServer(unittest.TestCase):
 
     def delivered(self, value):
         """(structured content, what the client rebuilds) for a text or JSON value sent through deliver_result."""
-        result = S.deliver_result(value)
+        result = delivery.deliver_result(value)
         data = mcp_client._with_inline_bytes(result, result.structured_content)
 
         async def fetch():
@@ -254,13 +256,13 @@ class DeliveryCostInTheServer(unittest.TestCase):
         self.link("50", "80")
         body = os.urandom(20_000)
         rid = self.client.post("/materialized-raw", content=body, headers={"Content-Type": "image/png"}).json()["result_id"]
-        result = S.large_result_auto(0, 0, result_id=rid)
+        result = tools.large_result_auto(0, 0, result_id=rid)
         self.assertEqual((result.structured_content["chosen_format"], result.structured_content["decode"]["transport"]), ("raw_blob", "inline_meta"))
         self.assertEqual(base64.b64decode(result.meta["transform/inline"]["data"]), body)
 
     def test_sampled_sizes_carry_encode_times_for_the_model(self):
         os.environ["FORMAT_HINTS_SAMPLE_ROWS"] = "2000"
-        hints = S.RESULT_REGISTRY[self.register(20_000)].cached_hints["hints"]
+        hints = results.RESULT_REGISTRY[self.register(20_000)].cached_hints["hints"]
         self.assertEqual(set(hints["encode_s"]) & {"parquet_blob", "arrow_ipc_blob"}, {"parquet_blob", "arrow_ipc_blob"})
 
 

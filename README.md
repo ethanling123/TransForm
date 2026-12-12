@@ -13,7 +13,6 @@ Repository: https://github.com/ethanling123/TransForm
 | `benchmarks/` | Workload drivers, the emulated-link setup, the analysis scripts and the run scripts. Its README gives the commands for each experiment |
 | `DATA.md` | Where each dataset comes from and where the scripts expect it |
 | `novas-workshop/` | Source of the earlier workshop paper that this work extends |
-| `java-server/`, `java-sdk/`, `pom.xml` | The Java server of the workshop paper and the MCP Java SDK it builds on. Nothing in this paper's experiments uses them |
 
 ## Setup
 
@@ -64,4 +63,4 @@ Measurements are not in the repository. The numbers in the paper come from one h
 
 ## Workshop paper
 
-`novas-workshop/main.tex` is the workshop paper, "TransForm: Dynamic Format Selection for MCP Tool Outputs in Agentic Data Systems" (Mukkera and Liu, NOVAS at VLDB 2026). Build it with `cd novas-workshop && latexmk -pdf main.tex`.
+`novas-workshop/main.tex` is the workshop paper, "TransForm: Dynamic Format Selection for MCP Tool Outputs in Agentic Data Systems" (Mukkera and Liu, NOVAS at VLDB 2026). Build it with `cd novas-workshop && latexmk -pdf main.tex`. The Java server that the workshop paper also evaluated is not part of this repository any more; it is in the history up to commit `a74b446`.

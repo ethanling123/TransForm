@@ -10,7 +10,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, Optional
@@ -18,9 +17,6 @@ from typing import Any, AsyncIterator, Dict, Optional
 import httpx
 from mcp import ClientSession  # type: ignore
 from mcp.client.streamable_http import streamable_http_client  # type: ignore
-
-# Env var for API key; when set, client sends Authorization: Bearer <key> on all requests
-MCP_API_KEY_ENV = "MCP_API_KEY"
 
 # The server's MCP endpoint (streamable HTTP)
 DEFAULT_MCP_URL = "http://localhost:8000/mcp/mcp"
@@ -38,43 +34,14 @@ def _unwrap_structured_content(data: Any) -> Any:
     return data
 
 
-def _auth_headers(api_key: Optional[str]) -> Dict[str, str]:
-    """Build Authorization header when api_key is set (from arg or MCP_API_KEY env)."""
-    key = api_key or os.environ.get(MCP_API_KEY_ENV)
-    if not key or not key.strip():
-        return {}
-    return {"Authorization": f"Bearer {key.strip()}"}
-
-
 @asynccontextmanager
-async def connect(
-    base_url: str = DEFAULT_MCP_URL,
-    api_key: Optional[str] = None,
-):
-    """
-    Connect to the MCP server. Use as: async with connect() as (session, client): ...
-
-    When MCP_API_KEY is set (or api_key is passed), the client sends
-    Authorization: Bearer <key> on MCP and on blob/stream fetches.
-    """
-    headers = _auth_headers(api_key)
-
-    if headers:
-        async with httpx.AsyncClient(headers=headers) as http_client:
-            async with streamable_http_client(base_url, http_client=http_client) as (
-                read_stream,
-                write_stream,
-                *_rest,
-            ):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    yield session, http_client
-    else:
-        async with streamable_http_client(base_url) as (read_stream, write_stream, *_rest):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                async with httpx.AsyncClient() as client:
-                    yield session, client
+async def connect(base_url: str = DEFAULT_MCP_URL):
+    """Connect to the MCP server. Use as: async with connect() as (session, client): ..."""
+    async with streamable_http_client(base_url) as (read_stream, write_stream, *_rest):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            async with httpx.AsyncClient() as client:
+                yield session, client
 
 
 async def call_large_json(

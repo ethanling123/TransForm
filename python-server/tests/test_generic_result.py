@@ -20,9 +20,13 @@ os.chdir(_SCRATCH)
 
 import httpx  # noqa: E402
 
+import arms  # noqa: E402
+import delivery  # noqa: E402
 import generic_result as G  # noqa: E402
+import registration  # noqa: E402
 import server_app as S  # noqa: E402
 import shared  # noqa: E402
+import tools  # noqa: E402
 from client import mcp_client  # noqa: E402
 
 # The codec variables are cleared too: golden_arm_bytes.py sets them for the whole process when another module imports it.
@@ -56,7 +60,7 @@ class Delivery(unittest.TestCase):
 
     def deliver(self, value, **kwargs):
         """(structured content, what the client rebuilds from it) for a result sent through deliver_result."""
-        result = S.deliver_result(value, **kwargs)
+        result = delivery.deliver_result(value, **kwargs)
         data = mcp_client._with_inline_bytes(result, result.structured_content)
 
         async def fetch():
@@ -116,7 +120,7 @@ class Delivery(unittest.TestCase):
 
     def test_the_client_reads_a_parquet_stream_too(self):
         split = G.inspect(response(3000), 4096).extraction
-        desc = S.large_parquet_stream(0, 0, rows_per_chunk=1000, result_id=S._register_arrow_table(split.table)).structured_content
+        desc = tools.large_parquet_stream(0, 0, rows_per_chunk=1000, result_id=registration.register_arrow_table(split.table)).structured_content
         data = {"decode": {"encoding": "parquet", "transport": "http_length_prefixed_stream", "url": desc["url"]},
                 "generic": {"kind": "json_records", "pointer": split.pointer, "envelope": {"kind": "json", "records": split.envelope}}}
 
@@ -188,7 +192,7 @@ class Delivery(unittest.TestCase):
         data, back = self.deliver(numbers, optimization_target="min_bytes")
         self.assertEqual((data["generic"]["kind"], data["generic"]["pointer"]), ("json_records", "/readings"))
         self.assertTrue(same(back, numbers))
-        whole = len(S._compress_raw(json.dumps(numbers, separators=(",", ":")).encode(), "brotli", 5))
+        whole = len(arms.encode_raw(json.dumps(numbers, separators=(",", ":")).encode(), "brotli", 5))
         self.assertLess(len(self.client.get(data["decode"]["url"].replace("http://localhost:8000", "")).content), whole)
 
         data, back = self.deliver(response(400), optimization_target="min_bytes")
@@ -206,7 +210,7 @@ class Delivery(unittest.TestCase):
         for content_type, kind, expected in (("application/json", "json_records", response(400)),
                                              ("text/plain; charset=utf-8", "text", body.decode())):
             rid = self.client.post("/materialized-raw", content=body, headers={"Content-Type": content_type}).json()["result_id"]
-            result = S.generic_result_auto(rid, optimization_target="min_bytes")
+            result = tools.generic_result_auto(rid, optimization_target="min_bytes")
             data = result.structured_content
             self.assertEqual(data["generic"]["kind"], kind)
 
@@ -217,7 +221,7 @@ class Delivery(unittest.TestCase):
 
     def test_the_tool_leaves_other_payloads_to_large_result_auto(self):
         rid = self.client.post("/materialized-raw", content=os.urandom(20_000), headers={"Content-Type": "image/png"}).json()["result_id"]
-        data = S.generic_result_auto(rid, optimization_target="min_bytes").structured_content
+        data = tools.generic_result_auto(rid, optimization_target="min_bytes").structured_content
         self.assertNotIn("generic", data)
         self.assertEqual(data["chosen_format"], "raw_blob")
 

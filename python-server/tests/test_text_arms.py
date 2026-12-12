@@ -21,6 +21,7 @@ import pyarrow.parquet as pq  # noqa: E402
 import format_selector as F  # noqa: E402
 import server_app as S  # noqa: E402
 import shared  # noqa: E402
+import tools  # noqa: E402
 
 
 def orders(n: int) -> pa.Table:
@@ -56,11 +57,11 @@ class TextArms(unittest.TestCase):
 
     def test_compressed_json_decodes_to_the_rows_the_json_arm_sends(self):
         rid = self.register(60)
-        text, _ = self.text_of(S.fetch_arm("json_zstd_blob", rid).structured_content["url"])
+        text, _ = self.text_of(tools.fetch_arm("json_zstd_blob", rid).structured_content["url"])
         self.assertEqual(json.loads(text), orders(60).to_pylist())
 
     def test_by_default_a_small_table_goes_out_as_compressed_json_when_that_is_smaller(self):
-        out = S.large_result_auto(0, 0, result_id=self.register(60), optimization_target="min_bytes").structured_content
+        out = tools.large_result_auto(0, 0, result_id=self.register(60), optimization_target="min_bytes").structured_content
         self.assertEqual(out["chosen_format"], "json_zstd_blob")
         text, wire = self.text_of(out["decode"]["url"])
         self.assertEqual(wire, out["decode"]["bytes"])
@@ -68,16 +69,16 @@ class TextArms(unittest.TestCase):
 
     def test_with_the_flag_off_the_selector_is_unchanged(self):
         os.environ["FORMAT_TEXT_ARMS"] = "0"
-        out = S.large_result_auto(0, 0, result_id=self.register(60), optimization_target="min_bytes").structured_content
+        out = tools.large_result_auto(0, 0, result_id=self.register(60), optimization_target="min_bytes").structured_content
         self.assertIn(out["chosen_format"], ("parquet_blob", "arrow_ipc_blob"))
 
     def test_a_table_over_the_size_limit_is_not_tried_as_text(self):
         os.environ["FORMAT_TEXT_ARMS_MAX_JSON_BYTES"] = "5000"
-        out = S.large_result_auto(0, 0, result_id=self.register(2000), optimization_target="min_bytes").structured_content
+        out = tools.large_result_auto(0, 0, result_id=self.register(2000), optimization_target="min_bytes").structured_content
         self.assertIn(out["chosen_format"], ("parquet_blob", "arrow_ipc_blob"))
 
     def test_a_table_under_the_inline_cutoff_still_comes_back_as_inline_json(self):
-        out = S.large_result_auto(0, 0, result_id=self.register(5), optimization_target="min_bytes").structured_content
+        out = tools.large_result_auto(0, 0, result_id=self.register(5), optimization_target="min_bytes").structured_content
         self.assertEqual(out["chosen_format"], "json")
 
     def test_a_small_table_with_a_timestamp_column_is_selected_without_error(self):
@@ -86,11 +87,11 @@ class TextArms(unittest.TestCase):
         buf = io.BytesIO()
         pq.write_table(table, buf)
         rid = self.client.post("/materialized", content=buf.getvalue(), headers={"Content-Type": "application/octet-stream"}).json()["result_id"]
-        out = S.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes").structured_content
+        out = tools.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes").structured_content
         self.assertEqual(out["chosen_format"], "json_zstd_blob")
 
     def test_streaming_targets_are_left_alone(self):
-        out = S.large_result_auto(0, 0, result_id=self.register(60), optimization_target="min_time_to_first_rows").structured_content
+        out = tools.large_result_auto(0, 0, result_id=self.register(60), optimization_target="min_time_to_first_rows").structured_content
         self.assertNotEqual(out["chosen_format"], "json_zstd_blob")
 
 

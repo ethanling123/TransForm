@@ -19,7 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.chdir(_SCRATCH)
 
 import shared  # noqa: E402,F401
+import arms  # noqa: E402
+import bird  # noqa: E402
+import delivery  # noqa: E402
 import server_app as S  # noqa: E402
+import tools  # noqa: E402
 
 
 class InlineJsonPathTest(unittest.TestCase):
@@ -28,9 +32,9 @@ class InlineJsonPathTest(unittest.TestCase):
         with sqlite3.connect(db) as conn:
             conn.execute("CREATE TABLE t (id INTEGER, name TEXT)")
             conn.executemany("INSERT INTO t VALUES (?, ?)", [(1, "a"), (2, "b")])
-        with mock.patch.object(S, "_resolve_bird_sqlite_path", return_value=str(db)), \
-                mock.patch.object(S, "select_format_with_hints", return_value="json"):
-            result = S.bird_query_run_inline("tiny", "SELECT id, name FROM t")
+        with mock.patch.object(bird, "resolve_sqlite_path", return_value=str(db)), \
+                mock.patch.object(delivery, "select_format_with_hints", return_value="json"):
+            result = tools.bird_query_run_inline("tiny", "SELECT id, name FROM t")
         structured = result.structured_content
         self.assertEqual(structured["chosen_format"], "json")
         self.assertEqual(structured["decode"]["transport"], "inline")
@@ -40,9 +44,9 @@ class InlineJsonPathTest(unittest.TestCase):
         with sqlite3.connect(db) as conn:
             conn.execute("CREATE TABLE t (id INTEGER, name TEXT)")
             conn.executemany("INSERT INTO t VALUES (?, ?)", [(i, f"customer {i % 7}") for i in range(400)])
-        with mock.patch.object(S, "_resolve_bird_sqlite_path", return_value=str(db)), \
-                mock.patch.object(S.arms, "encode_table_text", wraps=S.arms.encode_table_text) as encode:
-            out = S.bird_query_run_inline("mid", "SELECT id, name FROM t", optimization_target="min_bytes").structured_content
+        with mock.patch.object(bird, "resolve_sqlite_path", return_value=str(db)), \
+                mock.patch.object(arms, "encode_table_text", wraps=arms.encode_table_text) as encode:
+            out = tools.bird_query_run_inline("mid", "SELECT id, name FROM t", optimization_target="min_bytes").structured_content
             body = shared.client(S.app).get(out["decode"]["url"].replace("http://localhost:8000", "")).content
         self.assertEqual(out["chosen_format"], "json_zstd_blob")
         self.assertEqual(len(body), out["decode"]["bytes"])

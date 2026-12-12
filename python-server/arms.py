@@ -2,8 +2,6 @@
 
 An arm is (modality, container, codec, level, transport). Selection stays closed: the selector only
 sees arms with ``selectable=True``; the rest are reachable through the ``fetch_arm`` tool and ``GET /data/{handle}``.
-
-This module does not import ``server_app``; the server calls into it.
 """
 
 from __future__ import annotations

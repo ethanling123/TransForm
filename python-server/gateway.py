@@ -7,7 +7,7 @@ The config names the upstream servers, in the `mcpServers` form MCP clients use:
     {"mcpServers": {"files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data"]},
                     "search": {"url": "http://localhost:9000/mcp"}}}
 
-The gateway serves MCP at /gateway/ and the data plane of `server_app` on the same origin. A tool call is forwarded to
+The gateway serves MCP at /gateway/ and the server's data plane on the same origin. A tool call is forwarded to
 the server that owns the tool. A result whose text and structured content together are at most the inline cutoff
 (FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES) is returned as the upstream sent it. In a larger one, each text block over the
 cutoff, and the structured content if it is over the cutoff, goes through `deliver_result`; the reply lists the parts in
@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import time
 from typing import Any, Dict, List, Optional
 
@@ -38,8 +37,12 @@ from mcp.server.lowlevel import Server
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
+import delivery
 import generic_result
-import server_app as S
+import server_app
+import settings
+from format_selector import inline_cutoff_bytes
+from tools import mcp
 
 SESSIONS: Dict[str, ClientSession] = {}  # upstream name -> session
 TOOLS: Dict[str, types.Tool] = {}
@@ -48,16 +51,15 @@ COPY_MIN_BYTES = 512  # a text block smaller than this is sent even when it repe
 
 
 def passthrough() -> bool:
-    return os.environ.get("TRANSFORM_GATEWAY_PASSTHROUGH", "").strip().lower() in ("1", "true", "yes")
+    return settings.env_flag("TRANSFORM_GATEWAY_PASSTHROUGH")
 
 
 def load_config(path: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
-    path = path or os.environ.get("TRANSFORM_GATEWAY_CONFIG", "").strip()
+    path = path or settings.env_str("TRANSFORM_GATEWAY_CONFIG")
     if not path:
         return {}
     with open(path) as fh:
-        config = json.load(fh)
-    return config.get("mcpServers") or config.get("servers") or {}
+        return json.load(fh).get("mcpServers") or {}
 
 
 def _transport(spec: Dict[str, Any]):
@@ -101,13 +103,13 @@ async def upstreams(config: Dict[str, Dict[str, Any]]):
 
 
 def slim() -> bool:
-    return os.environ.get("TRANSFORM_GATEWAY_SLIM", "").strip().lower() in ("1", "true", "yes")
+    return settings.env_flag("TRANSFORM_GATEWAY_SLIM")
 
 
 def _delivered(value: Any) -> Dict[str, Any]:
-    result = S.deliver_result(value)
+    result = delivery.deliver_result(value)
     data = result.structured_content
-    inline = (result.meta or {}).get("transform/inline")
+    inline = (result.meta or {}).get(delivery.INLINE_META_KEY)
     if slim() and data["generic"]["kind"] in ("text", "json"):
         # Only what the client needs to rebuild the value: about 100 bytes where the selector's descriptor is about 800.
         decode = data["decode"]
@@ -126,7 +128,7 @@ def _delivered(value: Any) -> Dict[str, Any]:
 
 def through_selector(result: types.CallToolResult) -> types.CallToolResult:
     """The upstream result with its large parts replaced by what `deliver_result` returns for them."""
-    cutoff = S._json_obvious_winner_bytes()
+    cutoff = inline_cutoff_bytes()
     structured = result.structured_content
     structured_bytes = 0 if structured is None else len(json.dumps(structured, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
     sizes = [len(block.text.encode("utf-8", "replace")) if isinstance(block, types.TextContent) else 0 for block in result.content]
@@ -160,17 +162,17 @@ def through_selector(result: types.CallToolResult) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=summary)], structured_content={"gateway": gateway})
 
 
-async def _list_tools(ctx, params) -> types.ListToolsResult:
+async def list_tools(ctx, params) -> types.ListToolsResult:
     return types.ListToolsResult(tools=list(TOOLS.values()))
 
 
-async def _call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
+async def call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
     owner = OWNER.get(params.name)
     if owner is None:
         raise ValueError(f"unknown tool: {params.name}")
     started = time.perf_counter()
     result = await SESSIONS[owner].call_tool(params.name, arguments=params.arguments)
-    record_path = os.environ.get("TRANSFORM_GATEWAY_RECORD", "").strip()
+    record_path = settings.env_str("TRANSFORM_GATEWAY_RECORD")
     if record_path:
         with open(record_path, "a") as fh:
             fh.write(json.dumps({"server": owner, "tool": params.name, "arguments": params.arguments,
@@ -181,14 +183,15 @@ async def _call_tool(ctx, params: types.CallToolRequestParams) -> types.CallTool
     return await anyio.to_thread.run_sync(through_selector, result)
 
 
-server = Server("TransFormGateway", on_list_tools=_list_tools, on_call_tool=_call_tool)
+server = Server("TransFormGateway", on_list_tools=list_tools, on_call_tool=call_tool)
 _gateway_app = server.streamable_http_app(streamable_http_path="/", stateless_http=True, json_response=True, host="0.0.0.0")
 
 
 @contextlib.asynccontextmanager
 async def lifespan(app: Starlette):
-    async with S.mcp.session_manager.run(), server.session_manager.run(), upstreams(load_config()):
+    async with mcp.session_manager.run(), server.session_manager.run(), upstreams(load_config()):
         yield
 
 
-app = Starlette(routes=[Mount("/gateway", app=_gateway_app), *S.app.routes], middleware=S._middleware, lifespan=lifespan)
+app = Starlette(routes=[Mount("/gateway", app=_gateway_app), *server_app.app.routes], middleware=server_app.MIDDLEWARE,
+                lifespan=lifespan)

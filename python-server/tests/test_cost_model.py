@@ -17,8 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.chdir(_SCRATCH)
 
 import cost_model  # noqa: E402
+import hints as H  # noqa: E402
+import results  # noqa: E402
 import shared  # noqa: E402
 import server_app as S  # noqa: E402
+import tools  # noqa: E402
 from format_selector import OptimizationTarget, SelectionContext, select_format_with_hints  # noqa: E402
 
 TEXT = b"".join(b'{"id":%d,"name":"item-%d","tags":["a","b"]}\n' % (i, i % 97) for i in range(30_000))
@@ -44,8 +47,8 @@ class environ:
 
 class CostModel(unittest.TestCase):
     def test_codec_levels_match_the_arms_the_server_serves(self):
-        self.assertEqual(S.RAW_BYTE_CODECS["zstd_blob"][:2], ("zstd", 3))
-        self.assertEqual(S.RAW_BYTE_CODECS["brotli_blob"][:2], ("brotli", 5))
+        self.assertEqual(results.RAW_BYTE_CODECS["zstd_blob"][:2], ("zstd", 3))
+        self.assertEqual(results.RAW_BYTE_CODECS["brotli_blob"][:2], ("brotli", 5))
 
     def test_calibration_has_every_codec_with_positive_speeds(self):
         speeds = cost_model.calibrate()
@@ -111,29 +114,29 @@ class ServerHints(unittest.TestCase):
 
     def test_cost_aware_hints_compress_and_write_nothing(self):
         rid = self.register(TEXT)
-        cfg = S.RESULT_REGISTRY[rid]
-        hints = S._unstructured_hints(cfg, rid, cost_aware_mbps=10)
+        cfg = results.RESULT_REGISTRY[rid]
+        hints = H.bytes_hints(cfg, rid, cost_aware_mbps=10)
         self.assertTrue(hints["estimated"])
         self.assertEqual(cfg.raw_codec_paths, {})
         self.assertIsNone(cfg.raw_gzip_path)
 
-    def test_legacy_hints_still_compress_exactly(self):
+    def test_exact_hints_compress_with_every_codec(self):
         rid = self.register(TEXT)
-        cfg = S.RESULT_REGISTRY[rid]
-        hints = S._unstructured_hints(cfg, rid)
+        cfg = results.RESULT_REGISTRY[rid]
+        hints = H.bytes_hints(cfg, rid)
         self.assertNotIn("estimated", hints)
-        self.assertEqual(hints["zstd_bytes"], len(S._raw_codec_blob(cfg, rid, "zstd_blob")))
+        self.assertEqual(hints["zstd_bytes"], len(results.raw_codec_blob(cfg, rid, "zstd_blob")))
         self.assertTrue(cfg.raw_codec_paths)
 
     def call_auto(self, rid, target):
-        return S.large_result_auto(0, 0, result_id=rid, optimization_target=target).structured_content
+        return tools.large_result_auto(0, 0, result_id=rid, optimization_target=target).structured_content
 
     def test_auto_with_flag_on_a_fast_link_goes_raw_without_compressing(self):
         rid = self.register(TEXT)
         with environ(FORMAT_COST_AWARE="1", FORMAT_LATENCY_NETWORK_MBPS="1000000"):
             out = self.call_auto(rid, "min_latency")
         self.assertEqual(out["chosen_format"], "raw_blob")
-        self.assertEqual(S.RESULT_REGISTRY[rid].raw_codec_paths, {})
+        self.assertEqual(results.RESULT_REGISTRY[rid].raw_codec_paths, {})
 
     def test_auto_with_flag_on_a_slow_link_picks_a_codec_for_text(self):
         rid = self.register(TEXT)
@@ -146,20 +149,20 @@ class ServerHints(unittest.TestCase):
         with environ(FORMAT_COST_AWARE="1", FORMAT_LATENCY_NETWORK_MBPS="1000000"):
             out = self.call_auto(rid, "min_bytes")
         self.assertIn(out["chosen_format"], ("zstd_blob", "gzip_blob", "brotli_blob"))
-        self.assertTrue(S.RESULT_REGISTRY[rid].raw_codec_paths)
+        self.assertTrue(results.RESULT_REGISTRY[rid].raw_codec_paths)
 
     def test_flag_off_behaves_as_before_even_on_a_fast_link(self):
         rid = self.register(TEXT)
         with environ(FORMAT_LATENCY_NETWORK_MBPS="1000000"):
             self.call_auto(rid, "min_latency")
-        self.assertTrue(S.RESULT_REGISTRY[rid].raw_codec_paths)
+        self.assertTrue(results.RESULT_REGISTRY[rid].raw_codec_paths)
 
     def test_incompressible_payload_goes_raw_on_a_slow_link(self):
         rid = self.register(NOISE, "application/octet-stream")
         with environ(FORMAT_COST_AWARE="1", FORMAT_LATENCY_NETWORK_MBPS="5"):
             out = self.call_auto(rid, "min_latency")
         self.assertEqual(out["chosen_format"], "raw_blob")
-        self.assertEqual(S.RESULT_REGISTRY[rid].raw_codec_paths, {})
+        self.assertEqual(results.RESULT_REGISTRY[rid].raw_codec_paths, {})
 
 
 if __name__ == "__main__":
@@ -231,7 +234,7 @@ class TableCodecInServer(unittest.TestCase):
         cls.rows = n
 
     def auto(self, target="min_latency"):
-        return S.large_result_auto(0, 0, result_id=self.rid, optimization_target=target).structured_content
+        return tools.large_result_auto(0, 0, result_id=self.rid, optimization_target=target).structured_content
 
     def test_flag_off_keeps_the_default_arm(self):
         with environ(FORMAT_LATENCY_NETWORK_MBPS="5"):

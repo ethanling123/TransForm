@@ -1,27 +1,18 @@
-"""
-AdaEdge-inspired format selection: choose JSON vs Parquet vs Arrow IPC (blob/stream)
-using optimization target and data features (not just cell count).
+"""The selector's rules: choose an arm for a result from its size hints and the optimization target.
 
-Environment (optional ACE-style latency for *min_latency* and TTFR stream pick):
-
-- FORMAT_SELECT_TARGET — min_bytes | min_latency | min_time_to_first_rows (default min_latency).
-- FORMAT_LATENCY_NETWORK_MBPS — if > 0, min_latency uses transfer_time(bytes) + decode_proxy(bytes)
-  per format instead of raw min-bytes among blobs. 0 = keep min-bytes behavior (default).
-- FORMAT_LATENCY_DECODE_NS_PER_BYTE_JSON, _PARQUET_BLOB, _ARROW_IPC_BLOB — override ns/byte decode proxy.
-- FORMAT_LATENCY_CALIBRATION_JSON — path to JSON:
-  {"decode_ns_per_byte": {"json": ..., "parquet_blob": ..., "arrow_ipc_blob": ...}}
+- FORMAT_SELECT_TARGET: min_bytes, min_latency (default) or min_time_to_first_rows.
+- FORMAT_LATENCY_NETWORK_MBPS: with a link speed, min_latency scores each arm as transfer time plus decode time; at 0
+  it takes the smallest arm.
 """
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import Any, Literal, Optional
 
 import link_estimator
+import settings
 
 FormatName = Literal[
     "json",
@@ -60,59 +51,18 @@ class SelectionContext:
     prefer_streaming: bool = False  # Hint: client wants early rows / early termination
 
 
-# Tunable thresholds (can be replaced by lookup table later)
-CELLS_SMALL = 50_000  # Below this, JSON is often acceptable
-CELLS_MEDIUM = 300_000
-CELLS_LARGE = 2_000_000
-ROWS_STREAM_FAVOR = 50_000  # Above this, stream is better for time-to-first-rows
+# min_time_to_first_rows streams a table of more than CELLS_SMALL cells when the caller prefers streaming or the table
+# has at least ROWS_STREAM_FAVOR rows.
+CELLS_SMALL = 50_000
+ROWS_STREAM_FAVOR = 50_000
 
 # The inline cutoff: a result whose JSON is at or below this many bytes goes into the reply under MIN_LATENCY
 # and MIN_BYTES without a look at the Parquet and Arrow sizes. FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES overrides it.
-JSON_OBVIOUS_WINNER_BYTES_DEFAULT = 4096
+INLINE_CUTOFF_BYTES = 4096
 
 
-def _json_obvious_winner_bytes() -> int:
-    raw = os.environ.get("FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES", "").strip()
-    if raw:
-        try:
-            return max(0, int(raw))
-        except ValueError:
-            pass
-    return JSON_OBVIOUS_WINNER_BYTES_DEFAULT
-
-
-def select_format(context: SelectionContext) -> FormatName:
-    """
-    Choose format using optimization target and (n_rows, n_cols).
-    Multi-factor rules; no IPC (hints required to compare arrow sizes).
-    """
-    n_rows = context.n_rows
-    n_cols = context.n_cols
-    target = context.target
-    cells = n_rows * n_cols
-
-    if target == OptimizationTarget.MIN_TIME_TO_FIRST_ROWS:
-        if context.prefer_streaming or n_rows >= ROWS_STREAM_FAVOR:
-            if cells > CELLS_SMALL:
-                return "parquet_stream"
-        if cells <= CELLS_SMALL:
-            return "json"
-        return "parquet_blob"
-
-    if target == OptimizationTarget.MIN_BYTES:
-        if cells <= CELLS_SMALL:
-            return "json"
-        if cells > CELLS_LARGE:
-            return "parquet_stream"
-        return "parquet_blob"
-
-    if cells <= CELLS_SMALL:
-        return "json"
-    if cells <= CELLS_MEDIUM:
-        return "parquet_blob"
-    if cells <= CELLS_LARGE:
-        return "parquet_blob"
-    return "parquet_stream"
+def inline_cutoff_bytes() -> int:
+    return settings.env_int("FORMAT_HINTS_JSON_OBVIOUS_WINNER_BYTES", INLINE_CUTOFF_BYTES, minimum=0)
 
 
 def _min_blob_format(
@@ -133,70 +83,27 @@ def _min_blob_format(
     return min(candidates, key=lambda t: (t[0], t[1]))[2]
 
 
-def _get_network_mbps() -> float:
-    """
-    Effective link throughput for transfer-time term (ACE-style).
-    0 = disabled; min_latency falls back to min-bytes among blob formats.
-    Env: FORMAT_LATENCY_NETWORK_MBPS
-    """
-    raw = os.environ.get("FORMAT_LATENCY_NETWORK_MBPS", "0").strip()
-    try:
-        v = max(0.0, float(raw))
-    except ValueError:
-        v = 0.0
-    if v <= 0.0 and link_estimator.enabled():  # no configured link speed: use what clients have reported
-        v = link_estimator.estimate_mbps() or 0.0
-    return v
+def network_mbps() -> float:
+    """Link speed for the transfer-time term: FORMAT_LATENCY_NETWORK_MBPS, else what clients have reported
+    (FORMAT_LEARN_LINK), else 0, at which min_latency takes the smallest arm."""
+    mbps = settings.env_float("FORMAT_LATENCY_NETWORK_MBPS", 0.0, minimum=0.0)
+    if mbps <= 0.0 and link_estimator.enabled():
+        mbps = link_estimator.estimate_mbps() or 0.0
+    return mbps
 
 
-def _load_calibration_decode_ns() -> dict[str, float]:
-    """
-    Optional JSON from FORMAT_LATENCY_CALIBRATION_JSON, shape:
-    {"decode_ns_per_byte": {"json": 1.0, "parquet_blob": 4.0, "arrow_ipc_blob": 0.5}}
-    """
-    path = os.environ.get("FORMAT_LATENCY_CALIBRATION_JSON", "").strip()
-    if not path:
-        return {}
-    p = Path(path)
-    if not p.is_file():
-        return {}
-    try:
-        with open(p, encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
-    raw = data.get("decode_ns_per_byte")
-    if not isinstance(raw, dict):
-        return {}
-    out: dict[str, float] = {}
-    for k, v in raw.items():
-        try:
-            out[str(k)] = float(v)
-        except (TypeError, ValueError):
-            continue
-    return out
+# Decode time per byte of each blob, as min_latency charges it.
+DECODE_NS_PER_BYTE = {"json": 1.0, "parquet_blob": 4.0, "arrow_ipc_blob": 0.5}
 
 
-def _decode_ns_per_byte(fmt: Literal["json", "parquet_blob", "arrow_ipc_blob"]) -> float:
-    """Decode-time proxy (ns/byte); calibration JSON overrides per-key env FORMAT_LATENCY_DECODE_NS_PER_BYTE_<FMT>."""
-    cal = _load_calibration_decode_ns()
-    if fmt in cal:
-        return cal[fmt]
-    defaults = {"json": 1.0, "parquet_blob": 4.0, "arrow_ipc_blob": 0.5}
-    env_key = f"FORMAT_LATENCY_DECODE_NS_PER_BYTE_{fmt.upper()}"
-    raw = os.environ.get(env_key, "").strip()
-    if raw:
-        try:
-            return max(0.0, float(raw))
-        except ValueError:
-            pass
-    return defaults[fmt]
+def decode_ns_per_byte(fmt: Literal["json", "parquet_blob", "arrow_ipc_blob"]) -> float:
+    return DECODE_NS_PER_BYTE[fmt]
 
 
 def _estimated_e2e_latency_seconds(blob_bytes: int, fmt: Literal["json", "parquet_blob", "arrow_ipc_blob"]) -> float:
     """transfer(bytes/BW) + decode_proxy(ns/B * bytes); BW from FORMAT_LATENCY_NETWORK_MBPS."""
-    mbps = _get_network_mbps()
-    decode_s = blob_bytes * _decode_ns_per_byte(fmt) / 1e9
+    mbps = network_mbps()
+    decode_s = blob_bytes * decode_ns_per_byte(fmt) / 1e9
     if mbps <= 0.0:
         return decode_s
     transfer_s = (blob_bytes * 8.0) / (mbps * 1_000_000.0)
@@ -212,7 +119,7 @@ def _min_blob_format_latency(
     """
     Minimize ACE-style score when FORMAT_LATENCY_NETWORK_MBPS > 0; with no link speed, the smallest blob.
     """
-    mbps = _get_network_mbps()
+    mbps = network_mbps()
     if mbps <= 0.0:
         return _min_blob_format(json_bytes, parquet_bytes, arrow_ipc_bytes, json_zstd_bytes)
 
@@ -222,7 +129,7 @@ def _min_blob_format_latency(
     ]
     if json_zstd_bytes is not None:
         # The compressed bytes cross the link; the client then parses the whole JSON (zstd decompression is not modelled).
-        seconds = (json_zstd_bytes * 8.0) / (mbps * 1_000_000.0) + json_bytes * _decode_ns_per_byte("json") / 1e9
+        seconds = (json_zstd_bytes * 8.0) / (mbps * 1_000_000.0) + json_bytes * decode_ns_per_byte("json") / 1e9
         candidates.append((seconds, 1, "json_zstd_blob"))
     if arrow_ipc_bytes is not None:
         candidates.append(
@@ -232,23 +139,19 @@ def _min_blob_format_latency(
 
 
 def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> FormatName:
-    """
-    Choose format using optimization target and server-provided size hints.
-    Falls back to select_format(context) if hints lack required keys.
-    """
-    # Unstructured payload selection (text/blob): uses different hint keys.
+    """Choose an arm from the optimization target and the size hints: raw_bytes and the codec sizes for text and bytes,
+    json_bytes and parquet_bytes (with the Arrow and stream sizes when known) for tables."""
     if "raw_bytes" in hints or "text_inline_bytes" in hints:
         raw_b = hints.get("raw_bytes")
         if raw_b is None:
-            # Can't do much without raw_bytes; fall back to json/parquet ladder.
-            return select_format(context)
+            raise ValueError("hints for text or bytes need raw_bytes")
         raw_bytes = int(raw_b)
         # Like the JSON short-circuit for tables: a tiny text is returned inline, since a descriptor costs a round trip.
         inline_hint = hints.get("text_inline_bytes")
         if (
             context.target in (OptimizationTarget.MIN_LATENCY, OptimizationTarget.MIN_BYTES)
             and inline_hint is not None
-            and int(inline_hint) <= _json_obvious_winner_bytes()
+            and int(inline_hint) <= inline_cutoff_bytes()
         ):
             return "text_inline"
         # arm, hint key, tie-break rank: on equal cost prefer inline text, then cheaper decoders, then raw.
@@ -275,11 +178,11 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
 
         # For unstructured payloads, both min_latency and min_time_to_first_rows are
         # approximated as transfer-time dominated; decode is negligible (raw) or small (gzip).
-        if _get_network_mbps() <= 0.0:
+        if network_mbps() <= 0.0:
             return min_unstructured_bytes()
 
         def transfer_seconds(num_bytes: int) -> float:
-            mbps = _get_network_mbps()
+            mbps = network_mbps()
             if mbps <= 0.0:
                 return float(num_bytes)
             return (num_bytes * 8.0) / (mbps * 1_000_000.0)
@@ -291,7 +194,7 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
     json_b = hints.get("json_bytes")
     parquet_b = hints.get("parquet_bytes")
     if json_b is None or parquet_b is None:
-        return select_format(context)
+        raise ValueError("hints for a table need json_bytes and parquet_bytes")
     json_bytes = int(json_b)
     parquet_bytes = int(parquet_b)
     arrow_ipc_b = hints.get("arrow_ipc_bytes")
@@ -310,7 +213,7 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
     # MIN_TIME_TO_FIRST_ROWS is left out so that a streaming preference can still apply.
     if (
         target in (OptimizationTarget.MIN_LATENCY, OptimizationTarget.MIN_BYTES)
-        and json_bytes <= _json_obvious_winner_bytes()
+        and json_bytes <= inline_cutoff_bytes()
     ):
         return "json"
 
@@ -324,7 +227,7 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
         want_stream = context.prefer_streaming or n_rows >= ROWS_STREAM_FAVOR
         if want_stream and cells > CELLS_SMALL:
             if first_chunk_bytes is not None and arrow_ipc_first_chunk is not None:
-                if _get_network_mbps() <= 0.0:
+                if network_mbps() <= 0.0:
                     pick_pq = first_chunk_bytes <= arrow_ipc_first_chunk
                 else:
                     pq_s = _estimated_e2e_latency_seconds(first_chunk_bytes, "parquet_blob")
@@ -342,10 +245,6 @@ def select_format_with_hints(context: SelectionContext, hints: HintsDict) -> For
 
 
 def get_default_target() -> OptimizationTarget:
-    """Default target from env FORMAT_SELECT_TARGET."""
-    raw = os.environ.get("FORMAT_SELECT_TARGET", "min_latency").strip().lower()
-    try:
-        return OptimizationTarget(raw)
-    except ValueError:
-        return OptimizationTarget.MIN_LATENCY
+    """FORMAT_SELECT_TARGET, min_latency when unset or unknown."""
+    return OptimizationTarget(settings.env_choice("FORMAT_SELECT_TARGET", [t.value for t in OptimizationTarget], "min_latency"))
 

@@ -19,8 +19,11 @@ os.chdir(_SCRATCH)
 
 import pyarrow as pa  # noqa: E402
 
+import hints as H  # noqa: E402
+import results  # noqa: E402
 import shared  # noqa: E402
 import server_app as S  # noqa: E402
+import tools  # noqa: E402
 from format_selector import OptimizationTarget, SelectionContext, select_format_with_hints  # noqa: E402
 
 
@@ -65,7 +68,7 @@ class ServerArms(unittest.TestCase):
 
     def test_gzip_hint_exists_on_a_fresh_result(self):
         rid = self.register(b"abcdefgh" * 400_000)
-        hints = S._unstructured_hints(S.RESULT_REGISTRY[rid], rid)
+        hints = H.bytes_hints(results.RESULT_REGISTRY[rid], rid)
         self.assertIsNotNone(hints["gzip_bytes"])
         self.assertLess(hints["zstd_bytes"], hints["raw_bytes"])
         self.assertLess(hints["brotli_bytes"], hints["raw_bytes"])
@@ -73,7 +76,7 @@ class ServerArms(unittest.TestCase):
     def test_compressible_payload_uses_a_codec_arm_and_round_trips(self):
         payload = (b"row,value\n" + b"".join(b"%d,%d\n" % (i, i * 7) for i in range(300_000)))
         rid = self.register(payload)
-        result = S.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes")
+        result = tools.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes")
         structured = result.structured_content
         self.assertIn(structured["chosen_format"], ("zstd_blob", "brotli_blob"))
         decode = structured["decode"]
@@ -99,15 +102,15 @@ class ServerArms(unittest.TestCase):
     def test_already_compressed_payload_skips_the_codecs(self):
         payload = os.urandom(2 * 1024 * 1024)
         rid = self.register(payload, "application/octet-stream")
-        hints = S._unstructured_hints(S.RESULT_REGISTRY[rid], rid)
+        hints = H.bytes_hints(results.RESULT_REGISTRY[rid], rid)
         self.assertTrue(hints["already_compressed"])
         self.assertIsNone(hints["zstd_bytes"])
-        result = S.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes")
+        result = tools.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes")
         self.assertEqual(result.structured_content["chosen_format"], "raw_blob")
 
     def test_describe_lists_the_new_arms(self):
         rid = self.register(b"abcdefgh" * 400_000)
-        formats = S.describe_result_formats(0, 0, result_id=rid).structured_content["formats"]
+        formats = tools.describe_result_formats(0, 0, result_id=rid).structured_content["formats"]
         for arm in ("raw_blob", "gzip_blob", "zstd_blob", "brotli_blob", "text_inline"):
             self.assertIn(arm, formats)
 

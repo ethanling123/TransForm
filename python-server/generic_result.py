@@ -5,7 +5,7 @@ response with `items` and a few fields around it); `inspect` finds it so the ser
 arms and the rest (the envelope) inline. The split is only offered when putting the array back gives exactly the result
 the tool returned; everything else goes out whole through the unstructured arms.
 
-This module does not import ``server_app``; the server and the census (benchmarks/sweeps/census.py) call into it.
+The census (benchmarks/sweeps/census.py) uses the same classifier, so the shapes have one definition.
 """
 
 from __future__ import annotations

@@ -23,10 +23,12 @@ import numpy as np  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
+import delivery  # noqa: E402
 import shared  # noqa: E402
 import server_app as S  # noqa: E402
+import tools  # noqa: E402
 
-KEY = S.INLINE_META_KEY
+KEY = delivery.INLINE_META_KEY
 TEXT = b"".join(b'{"id":%d,"event":"click","path":"/item/%d"}\n' % (i, i % 97) for i in range(4000))
 
 
@@ -59,7 +61,7 @@ class InlineTransport(unittest.TestCase):
                                   headers={"Content-Type": "application/octet-stream"}).json()["result_id"]
 
     def auto(self, rid, target="min_bytes"):
-        return S.large_result_auto(0, 0, result_id=rid, optimization_target=target)
+        return tools.large_result_auto(0, 0, result_id=rid, optimization_target=target)
 
     def served(self, structured):
         url = structured["decode"]["url"].replace("http://localhost:8000", "")
@@ -90,8 +92,8 @@ class InlineTransport(unittest.TestCase):
 
     def test_the_round_trip_saved_must_exceed_the_base64_cost(self):
         with environ(FORMAT_INLINE_MAX_BYTES="1000000", FORMAT_LATENCY_RTT_MS="1", FORMAT_LATENCY_NETWORK_MBPS="1"):
-            self.assertFalse(S._should_inline(200_000))  # 0.5 s of extra transfer to save 1 ms
-            self.assertTrue(S._should_inline(100))
+            self.assertFalse(delivery.should_inline(200_000))  # 0.5 s of extra transfer to save 1 ms
+            self.assertTrue(delivery.should_inline(100))
 
     def test_unstructured_codec_arm_inlines_the_compressed_bytes(self):
         rid = self.client.post("/materialized-raw", content=TEXT, headers={"Content-Type": "text/plain"}).json()["result_id"]
@@ -147,8 +149,8 @@ class ConditionalFetch(unittest.TestCase):
         table = cls.client.post("/materialized", content=buf.getvalue(), headers={"Content-Type": "application/octet-stream"}).json()["result_id"]
         cls.table_id = table
         cls.urls = {"raw": f"/raw/{raw}",
-                    "parquet": S.large_parquet_blob(0, 0, result_id=table).structured_content["url"].replace("http://localhost:8000", ""),
-                    "arrow": S.large_arrow_ipc_blob(0, 0, result_id=table).structured_content["url"].replace("http://localhost:8000", "")}
+                    "parquet": tools.large_parquet_blob(0, 0, result_id=table).structured_content["url"].replace("http://localhost:8000", ""),
+                    "arrow": tools.large_arrow_ipc_blob(0, 0, result_id=table).structured_content["url"].replace("http://localhost:8000", "")}
 
     def test_every_blob_route_sends_an_etag_and_honours_if_none_match(self):
         for name, url in self.urls.items():
@@ -167,7 +169,7 @@ class ConditionalFetch(unittest.TestCase):
         self.assertNotEqual(self.client.get(self.urls["raw"]).headers["etag"], self.client.get(f"/raw/{other}").headers["etag"])
 
     def test_the_digest_header_is_only_on_a_full_response(self):
-        desc = S.fetch_arm("raw_blob", self.urls["raw"].rsplit("/", 1)[1]).structured_content
+        desc = tools.fetch_arm("raw_blob", self.urls["raw"].rsplit("/", 1)[1]).structured_content
         url = desc["data_url"].replace("http://localhost:8000", "")
         full = self.client.get(url)
         self.assertEqual(full.headers["x-content-digest"], hashlib.sha256(full.content).hexdigest())

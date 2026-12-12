@@ -16,10 +16,12 @@ os.environ.setdefault("TRANSFORM_SCRATCH_DIR", _SCRATCH)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.chdir(_SCRATCH)
 
+import delivery  # noqa: E402
 import format_selector  # noqa: E402
 import link_estimator  # noqa: E402
 import server_app as S  # noqa: E402
 import shared  # noqa: E402
+import tools  # noqa: E402
 
 
 class environ:
@@ -60,16 +62,16 @@ class LinkEstimator(unittest.TestCase):
     def test_the_selector_uses_the_estimate_only_when_enabled_and_nothing_is_configured(self):
         for _ in range(3):
             link_estimator.observe(1_250_000, 1.0)  # 10 Mbit/s
-        self.assertEqual(format_selector._get_network_mbps(), 0.0)
+        self.assertEqual(format_selector.network_mbps(), 0.0)
         with environ(FORMAT_LEARN_LINK="1"):
-            self.assertAlmostEqual(format_selector._get_network_mbps(), 10.0)
+            self.assertAlmostEqual(format_selector.network_mbps(), 10.0)
             with environ(FORMAT_LATENCY_NETWORK_MBPS="50"):
-                self.assertEqual(format_selector._get_network_mbps(), 50.0)
+                self.assertEqual(format_selector.network_mbps(), 50.0)
 
     def test_record_format_outcome_feeds_it_and_reports_the_estimate(self):
         with environ(FORMAT_LEARN_LINK="1"):
             for _ in range(3):
-                out = S.record_format_outcome(0, 0, "min_latency", "raw_blob", bytes=2_500_000, latency_s=2.0).structured_content
+                out = tools.record_format_outcome(downloaded_bytes=2_500_000, latency_s=2.0).structured_content
         self.assertAlmostEqual(out["link_mbps_estimate"], 10.0)
 
     def test_round_trip_time_is_the_median_of_enough_reports(self):
@@ -86,14 +88,14 @@ class LinkEstimator(unittest.TestCase):
     def test_the_inline_rule_uses_the_learned_link_only_when_enabled_and_nothing_is_configured(self):
         os.environ.pop("FORMAT_LATENCY_RTT_MS", None)
         for _ in range(3):
-            S.record_format_outcome(0, 0, "min_latency", "raw_blob", bytes=1_250_000, latency_s=1.0, rtt_s=0.001)  # 10 Mbit/s, 1 ms
+            tools.record_format_outcome(downloaded_bytes=1_250_000, latency_s=1.0, rtt_s=0.001)  # 10 Mbit/s, 1 ms
         with environ(FORMAT_INLINE_MAX_BYTES="1000000"):
-            self.assertTrue(S._should_inline(200_000))  # nothing learned is used: only the size cap applies
+            self.assertTrue(delivery.should_inline(200_000))  # nothing learned is used: only the size cap applies
             with environ(FORMAT_LEARN_LINK="1"):
-                self.assertFalse(S._should_inline(200_000))  # 54 ms of extra transfer to save a 1 ms round trip
-                self.assertTrue(S._should_inline(1_000))
+                self.assertFalse(delivery.should_inline(200_000))  # 54 ms of extra transfer to save a 1 ms round trip
+                self.assertTrue(delivery.should_inline(1_000))
                 with environ(FORMAT_LATENCY_RTT_MS="500"):
-                    self.assertTrue(S._should_inline(200_000))
+                    self.assertTrue(delivery.should_inline(200_000))
 
 
 if __name__ == "__main__":

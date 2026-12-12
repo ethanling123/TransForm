@@ -18,7 +18,6 @@ on the server stands in for the client's, which is not measured.
 from __future__ import annotations
 
 import gzip
-import os
 import random
 import time
 from functools import lru_cache
@@ -26,6 +25,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 import pyarrow as pa
 
+import settings
 import size_predictor
 
 SAMPLE_BYTES = 256 * 1024
@@ -37,7 +37,7 @@ def _arrow(codec: str, level: int):
     return (lambda b: c.compress(b, asbytes=True)), (lambda b, n: c.decompress(b, decompressed_size=n, asbytes=True))
 
 
-# arm -> (compress, decompress(data, original_size)); levels match RAW_BYTE_CODECS and gzip.compress in server_app.
+# arm -> (compress, decompress(data, original_size)); levels match results.RAW_BYTE_CODECS and the gzip blob.
 _zstd = _arrow("zstd", 3)
 _brotli = _arrow("brotli", 5)
 CODECS: Dict[str, Tuple[Callable[[bytes], bytes], Callable[[bytes, int], bytes]]] = {
@@ -49,7 +49,7 @@ SAMPLE_ORDER = ("zstd_blob", "gzip_blob", "brotli_blob")
 
 
 def enabled() -> bool:
-    return os.environ.get("FORMAT_COST_AWARE", "").strip().lower() in ("1", "true", "yes")
+    return settings.env_flag("FORMAT_COST_AWARE")
 
 
 def _calibration_buffer() -> bytes:

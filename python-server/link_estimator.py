@@ -8,10 +8,11 @@ round trips do not dominate. Round-trip time is learned the same way, from times
 
 from __future__ import annotations
 
-import os
 import statistics
 from collections import deque
 from typing import Deque, Optional
+
+import settings
 
 MIN_OBSERVATION_BYTES = 200_000
 MIN_OBSERVATIONS = 3
@@ -22,7 +23,7 @@ _rtts: Deque[float] = deque(maxlen=WINDOW)
 
 
 def enabled() -> bool:
-    return os.environ.get("FORMAT_LEARN_LINK", "").strip().lower() in ("1", "true", "yes")
+    return settings.env_flag("FORMAT_LEARN_LINK")
 
 
 def observe(num_bytes: Optional[int], seconds: Optional[float]) -> None:

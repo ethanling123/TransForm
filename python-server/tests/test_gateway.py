@@ -82,8 +82,8 @@ class Gateway(unittest.TestCase):
                 await session.initialize()
                 await G.add_upstream("upstream", session)
                 try:
-                    listed = await G._list_tools(None, None)
-                    reply = await G._call_tool(None, types.CallToolRequestParams(name=name, arguments={}))
+                    listed = await G.list_tools(None, None)
+                    reply = await G.call_tool(None, types.CallToolRequestParams(name=name, arguments={}))
                 finally:
                     G.remove_upstream("upstream")
             self.assertEqual([tool.name for tool in listed.tools], list(RESULTS))

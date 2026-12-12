@@ -24,6 +24,7 @@ import pyarrow.parquet as pq  # noqa: E402
 
 import shared  # noqa: E402
 import server_app as S  # noqa: E402
+import tools  # noqa: E402
 
 
 def chunks(body: bytes):
@@ -56,7 +57,7 @@ class StreamArms(unittest.TestCase):
 
     def test_parquet_stream_chunks_rebuild_the_table(self):
         for strategy in ("default", "data_driven"):
-            desc = S.large_parquet_stream(0, 0, rows_per_chunk=3000, result_id=self.rid, encoding_strategy=strategy).structured_content
+            desc = tools.large_parquet_stream(0, 0, rows_per_chunk=3000, result_id=self.rid, encoding_strategy=strategy).structured_content
             parts = [pq.read_table(io.BytesIO(c)) for c in chunks(self.fetch(desc))]
             self.assertEqual([p.num_rows for p in parts], [3000] * 6 + [2000])
             joined = pa.concat_tables(parts)
@@ -64,7 +65,7 @@ class StreamArms(unittest.TestCase):
                 self.assertEqual(joined[name].to_pylist(), self.table[name].to_pylist(), f"{strategy}: {name}")
 
     def test_arrow_ipc_stream_chunks_rebuild_the_table(self):
-        desc = S.large_arrow_ipc_stream(0, 0, rows_per_chunk=3000, result_id=self.rid).structured_content
+        desc = tools.large_arrow_ipc_stream(0, 0, rows_per_chunk=3000, result_id=self.rid).structured_content
         parts = [ipc.open_file(pa.BufferReader(c)).read_all() for c in chunks(self.fetch(desc))]
         joined = pa.concat_tables(parts)
         self.assertEqual(joined.num_rows, self.table.num_rows)

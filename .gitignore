@@ -14,22 +14,6 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Java builds
-**/target/
-java-server/bin/
-java-server/results/
-*.class
-*.iml
-.classpath
-.project
-.settings/
-
-# Parts of the vendored Java SDK that the build does not need
-java-sdk/conformance-tests/
-java-sdk/mcp-test/
-java-sdk/docs/
-java-sdk/.github/
-
 # Data and measurements (see DATA.md)
 data/
 results/

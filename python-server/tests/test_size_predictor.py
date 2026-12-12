@@ -22,9 +22,12 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
 import arms  # noqa: E402
+import delivery  # noqa: E402
+import results  # noqa: E402
 import server_app as S  # noqa: E402
 import shared  # noqa: E402
 import size_predictor  # noqa: E402
+import tools  # noqa: E402
 
 ROWS = 20_000
 
@@ -49,7 +52,7 @@ class Prediction(unittest.TestCase):
             self.assertAlmostEqual(predicted[arm] / len(encode(table)), 1.0, delta=0.15, msg=arm)
 
     def test_the_sample_has_the_rows_asked_for_and_spans_the_table(self):
-        ids = pa.concat_tables(size_predictor._blocks(orders(ROWS), 2000)).column("order_id").to_pylist()
+        ids = pa.concat_tables(size_predictor.blocks(orders(ROWS), 2000)).column("order_id").to_pylist()
         self.assertEqual(len(ids), 2000)
         self.assertEqual(ids, sorted(ids), "the sample keeps the table's row order")
         self.assertLess(min(ids), ROWS // 8)
@@ -89,13 +92,13 @@ class SampledHints(unittest.TestCase):
 
     def test_only_the_chosen_arm_is_encoded_in_full_and_only_once(self):
         os.environ["FORMAT_HINTS_SAMPLE_ROWS"] = "2000"
-        with mock.patch.object(S.arms, "encode_parquet", wraps=arms.encode_parquet) as parquet, \
-                mock.patch.object(S.arms, "encode_arrow_ipc", wraps=arms.encode_arrow_ipc) as ipc:
+        with mock.patch.object(arms, "encode_parquet", wraps=arms.encode_parquet) as parquet, \
+                mock.patch.object(arms, "encode_arrow_ipc", wraps=arms.encode_arrow_ipc) as ipc:
             rid = self.register(ROWS)
             self.assertEqual((self.full_encodes(parquet), self.full_encodes(ipc)), (0, 0), "sizing must not encode the whole table")
-            self.assertEqual(S.RESULT_REGISTRY[rid].cached_hints["hints"]["sampled_rows"], 2000)
+            self.assertEqual(results.RESULT_REGISTRY[rid].cached_hints["hints"]["sampled_rows"], 2000)
             for _ in range(2):
-                out = S.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes").structured_content
+                out = tools.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes").structured_content
                 body = self.client.get(out["decode"]["url"].replace("http://localhost:8000", "")).content
             self.assertEqual(self.full_encodes(parquet) + self.full_encodes(ipc), 1)
             self.assertEqual(out["payload"]["size"], len(body), "the descriptor of a sampled result carries the real size")
@@ -104,24 +107,24 @@ class SampledHints(unittest.TestCase):
         self.assertEqual(read.num_rows, ROWS)
 
     def test_the_sampled_choice_matches_the_exact_choice(self):
-        exact = S.large_result_auto(0, 0, result_id=self.register(ROWS), optimization_target="min_bytes").structured_content
+        exact = tools.large_result_auto(0, 0, result_id=self.register(ROWS), optimization_target="min_bytes").structured_content
         os.environ["FORMAT_HINTS_SAMPLE_ROWS"] = "2000"
-        sampled = S.large_result_auto(0, 0, result_id=self.register(ROWS), optimization_target="min_bytes").structured_content
+        sampled = tools.large_result_auto(0, 0, result_id=self.register(ROWS), optimization_target="min_bytes").structured_content
         self.assertEqual(sampled["chosen_format"], exact["chosen_format"])
 
     def test_off_by_default_and_exact_for_a_table_no_larger_than_the_sample(self):
-        self.assertNotIn("sampled_rows", S.RESULT_REGISTRY[self.register(ROWS)].cached_hints["hints"])
+        self.assertNotIn("sampled_rows", results.RESULT_REGISTRY[self.register(ROWS)].cached_hints["hints"])
         os.environ["FORMAT_HINTS_SAMPLE_ROWS"] = "2000"
-        self.assertNotIn("sampled_rows", S.RESULT_REGISTRY[self.register(2000)].cached_hints["hints"])
+        self.assertNotIn("sampled_rows", results.RESULT_REGISTRY[self.register(2000)].cached_hints["hints"])
 
     def test_compressed_json_sized_from_a_sample_is_encoded_once_when_chosen(self):
         os.environ["FORMAT_HINTS_SAMPLE_ROWS"] = "500"
-        with mock.patch.object(S.arms, "encode_table_text", wraps=arms.encode_table_text) as text:
+        with mock.patch.object(arms, "encode_table_text", wraps=arms.encode_table_text) as text:
             rid = self.register(4000)
-            self.assertIn("json_zstd_bytes", S.RESULT_REGISTRY[rid].cached_hints["hints"])
+            self.assertIn("json_zstd_bytes", results.RESULT_REGISTRY[rid].cached_hints["hints"])
             self.assertEqual(sum(1 for c in text.call_args_list if c.args[0].num_rows == 4000), 0)
-            with mock.patch.object(S, "select_format_with_hints", return_value="json_zstd_blob"):
-                out = S.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes").structured_content
+            with mock.patch.object(delivery, "select_format_with_hints", return_value="json_zstd_blob"):
+                out = tools.large_result_auto(0, 0, result_id=rid, optimization_target="min_bytes").structured_content
             body = self.client.get(out["decode"]["url"].replace("http://localhost:8000", "")).content
             self.assertEqual(sum(1 for c in text.call_args_list if c.args[0].num_rows == 4000), 1)
         self.assertEqual(len(body), out["decode"]["bytes"])

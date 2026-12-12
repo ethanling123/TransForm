@@ -43,7 +43,7 @@ def compute_column_features(table: pa.Table) -> Dict[str, Dict[str, Any]]:
 
         try:
             n_unique = len(arr.unique())
-        except Exception:
+        except pa.ArrowException:  # types Arrow cannot hash count as all distinct
             n_unique = n_rows
         feat["n_unique"] = n_unique
         feat["cardinality_ratio"] = n_unique / n_rows if n_rows > 0 else 1.0
@@ -66,19 +66,13 @@ def compute_column_features(table: pa.Table) -> Dict[str, Dict[str, Any]]:
                     feat["is_sorted"] = True
                     feat["max_value"] = int(valid[0]) if len(valid) else 0
                     feat["min_value"] = feat["max_value"]
-            except Exception:
+            except (ValueError, OverflowError):  # an integer column with nulls comes back as floats with NaN; inf too
                 feat["is_sorted"] = False
         elif is_string and n_rows > 1:
-            try:
-                py_list = arr.to_pylist()
-                non_null = [s for s in py_list if s is not None]
-                feat["is_sorted"] = all(a <= b for a, b in zip(non_null, non_null[1:]))
-                lengths = [len(s) for s in non_null]
-                feat["mean_value_length"] = (
-                    sum(lengths) / len(lengths) if lengths else 0
-                )
-            except Exception:
-                feat["is_sorted"] = False
+            non_null = [s for s in arr.to_pylist() if s is not None]
+            feat["is_sorted"] = all(a <= b for a, b in zip(non_null, non_null[1:]))
+            lengths = [len(s) for s in non_null]
+            feat["mean_value_length"] = sum(lengths) / len(lengths) if lengths else 0
         else:
             feat.setdefault("is_sorted", n_rows <= 1)
 
@@ -95,7 +89,6 @@ def select_encoding_params(table: pa.Table) -> Dict[str, Any]:
       use_dictionary  – list of column names that should use dictionary encoding
                         (passed directly to ``pq.write_table(use_dictionary=...)``)
       column_encoding – dict[column_name, str] | None  (per-column encoding override)
-      features        – dict[column_name, feature_dict]
 
     Rules (CodecDB-inspired):
       * cardinality_ratio < CARDINALITY_THRESHOLD → dictionary (PyArrow default)
@@ -128,5 +121,4 @@ def select_encoding_params(table: pa.Table) -> Dict[str, Any]:
     return {
         "use_dictionary": dict_columns,
         "column_encoding": column_encoding if column_encoding else None,
-        "features": features,
     }

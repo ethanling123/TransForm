@@ -15,16 +15,19 @@ from golden_arm_bytes import GOLDEN, collect, fixture_parquet, fixture_text  # s
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
+import gzip  # noqa: E402
+
 import arms  # noqa: E402
 import format_selector  # noqa: E402
 import server_app as S  # noqa: E402
 import shared  # noqa: E402
+import tools  # noqa: E402
 
 LOCAL = "http://localhost:8000"
-NEW_TABLE_ARMS = ["parquet_none_blob", "parquet_gzip_blob", "parquet_lz4_blob", "parquet_zstd1_blob",
-                  "parquet_zstd3_blob", "parquet_zstd9_blob", "arrow_ipc_lz4_blob", "arrow_ipc_zstd_blob"]
-LEGACY = ["json", "parquet_blob", "parquet_stream", "arrow_ipc_blob", "arrow_ipc_stream", "text_inline", "raw_blob",
-          "gzip_blob", "zstd_blob", "brotli_blob"]
+CODEC_TABLE_ARMS = ["parquet_none_blob", "parquet_gzip_blob", "parquet_lz4_blob", "parquet_zstd1_blob",
+                    "parquet_zstd3_blob", "parquet_zstd9_blob", "arrow_ipc_lz4_blob", "arrow_ipc_zstd_blob"]
+ROUTED_ARMS = ["json", "parquet_blob", "parquet_stream", "arrow_ipc_blob", "arrow_ipc_stream", "text_inline", "raw_blob",
+               "gzip_blob", "zstd_blob", "brotli_blob"]  # the selectable arms that have a route of their own
 
 
 def path_of(url: str) -> str:
@@ -35,10 +38,10 @@ class Registry(unittest.TestCase):
     def test_selectable_arms_match_the_selector(self):
         selectable = set(arms.REGISTRY.names(selectable_only=True))
         self.assertEqual(selectable, set(typing.get_args(format_selector.FormatName)))
-        self.assertEqual(selectable, {*LEGACY, "json_zstd_blob"})
+        self.assertEqual(selectable, {*ROUTED_ARMS, "json_zstd_blob"})
 
-    def test_new_table_arms_are_registered_but_not_selectable(self):
-        for name in NEW_TABLE_ARMS:
+    def test_codec_table_arms_are_registered_but_not_selectable(self):
+        for name in CODEC_TABLE_ARMS:
             spec = arms.REGISTRY.get(name)
             self.assertFalse(spec.selectable, name)
             self.assertEqual((spec.modality, spec.transport), ("table", "blob"))
@@ -49,7 +52,7 @@ class Registry(unittest.TestCase):
 
     def test_for_modality(self):
         table = {s.name for s in arms.REGISTRY.for_modality("table")}
-        self.assertTrue({"json", "parquet_blob", *NEW_TABLE_ARMS} <= table)
+        self.assertTrue({"json", "parquet_blob", *CODEC_TABLE_ARMS} <= table)
         self.assertNotIn("raw_blob", table)
 
     def test_duplicate_registration_is_rejected(self):
@@ -85,11 +88,6 @@ class Encoders(unittest.TestCase):
         pq.write_table(self.table, buf, compression="zstd", compression_level=3)
         self.assertEqual(arms.encode_parquet(self.table, "zstd", 3, "default"), buf.getvalue())
 
-    def test_parquet_wrapper_in_server_matches_registry_encoder(self):
-        for strategy in ("default", "data_driven"):
-            self.assertEqual(S._encode_parquet(self.table, "snappy", strategy),
-                             arms.encode_parquet(self.table, "snappy", None, strategy))
-
     def test_arrow_ipc_round_trip(self):
         for codec in ("none", "lz4", "zstd"):
             data = arms.encode_arrow_ipc(self.table, codec)
@@ -113,14 +111,14 @@ class DataPlane(unittest.TestCase):
                                       headers={"Content-Type": "text/csv"}).json()["result_id"]
 
     def fetch(self, arm, rid=None):
-        out = S.fetch_arm(arm, result_id=rid or self.table_id)
+        out = tools.fetch_arm(arm, result_id=rid or self.table_id)
         return out.structured_content
 
-    def test_legacy_golden_bytes_are_unchanged(self):
-        self.assertEqual(collect(S, self.client), json.loads(GOLDEN.read_text()))
+    def test_golden_bytes_are_unchanged(self):
+        self.assertEqual(collect(self.client), json.loads(GOLDEN.read_text()))
 
     def test_every_new_table_arm_serves_a_decodable_payload(self):
-        for name in NEW_TABLE_ARMS:
+        for name in CODEC_TABLE_ARMS:
             desc = self.fetch(name)
             self.assertEqual((desc["mode"], desc["format"], desc["modality"]), (name, name, "table"), name)
             response = self.client.get(path_of(desc["data_url"]))
@@ -141,31 +139,31 @@ class DataPlane(unittest.TestCase):
         self.assertLess(sizes["parquet_zstd9_blob"], sizes["parquet_zstd1_blob"])
         self.assertEqual(len(set(sizes.values())), 3)
 
-    def test_data_route_matches_the_legacy_route_for_every_legacy_blob_arm(self):
+    def test_data_route_matches_the_arm_route_for_every_routed_arm(self):
         cases = [
-            (S.large_parquet_blob(0, 0, result_id=self.table_id).structured_content, None),
-            (S.large_arrow_ipc_blob(0, 0, result_id=self.table_id).structured_content, None),
-            (S.large_parquet_stream(0, 0, rows_per_chunk=1000, result_id=self.table_id).structured_content, None),
-            (S.large_arrow_ipc_stream(0, 0, rows_per_chunk=1000, result_id=self.table_id).structured_content, None),
+            (tools.large_parquet_blob(0, 0, result_id=self.table_id).structured_content, None),
+            (tools.large_arrow_ipc_blob(0, 0, result_id=self.table_id).structured_content, None),
+            (tools.large_parquet_stream(0, 0, rows_per_chunk=1000, result_id=self.table_id).structured_content, None),
+            (tools.large_arrow_ipc_stream(0, 0, rows_per_chunk=1000, result_id=self.table_id).structured_content, None),
         ]
         for name in ("raw_blob", "gzip_blob", "zstd_blob", "brotli_blob"):
             cases.append((self.fetch(name, self.text_id), None))
         for desc, _ in cases:
-            legacy = self.client.get(path_of(desc["url"]))
+            routed = self.client.get(path_of(desc["url"]))
             via_data = self.client.get(path_of(desc["data_url"]))
             self.assertEqual(via_data.status_code, 200, desc["mode"])
             if desc["mode"] == "gzip_blob":
-                self.assertEqual(S.gzip.decompress(via_data.content) if via_data.headers.get("content-encoding") != "gzip"
+                self.assertEqual(gzip.decompress(via_data.content) if via_data.headers.get("content-encoding") != "gzip"
                                  else via_data.content, self.text)
             else:
-                self.assertEqual(via_data.content, legacy.content, desc["mode"])
+                self.assertEqual(via_data.content, routed.content, desc["mode"])
             if not desc["mode"].endswith("_stream"):
                 self.assertEqual(via_data.headers["x-payload-codec"], str(desc["codec"]))
                 if desc["mode"] != "gzip_blob":  # httpx has already undone Content-Encoding for gzip
                     self.assertEqual(via_data.headers["x-content-digest"], hashlib.sha256(via_data.content).hexdigest())
 
     def test_descriptors_keep_their_old_fields_and_gain_the_new_ones(self):
-        desc = S.large_parquet_blob(0, 0, result_id=self.table_id).structured_content
+        desc = tools.large_parquet_blob(0, 0, result_id=self.table_id).structured_content
         for old in ("mode", "id", "url", "n_rows", "n_cols", "compression", "encoding_strategy"):
             self.assertIn(old, desc)
         for new in ("modality", "mime_type", "codec", "data_url"):
@@ -174,7 +172,7 @@ class DataPlane(unittest.TestCase):
         self.assertTrue(desc["data_url"].startswith(f"{LOCAL}/data/"))
 
     def test_size_and_digest_appear_only_when_the_bytes_are_already_cached(self):
-        desc = S.large_parquet_blob(0, 0, result_id=self.table_id).structured_content
+        desc = tools.large_parquet_blob(0, 0, result_id=self.table_id).structured_content
         body = self.client.get(path_of(desc["data_url"])).content
         self.assertEqual(desc["size"], len(body))
         self.assertEqual(desc["digest"], hashlib.sha256(body).hexdigest())
@@ -189,10 +187,10 @@ class DataPlane(unittest.TestCase):
         for arm, rid in (("nope", self.table_id), ("raw_blob", self.table_id), ("parquet_zstd3_blob", self.text_id),
                          ("json", self.table_id)):
             with self.assertRaises(ValueError, msg=arm):
-                S.fetch_arm(arm, result_id=rid)
+                tools.fetch_arm(arm, result_id=rid)
 
     def test_list_arms_describes_the_registry(self):
-        listing = S.list_arms().structured_content["arms"]
+        listing = tools.list_arms().structured_content["arms"]
         by_name = {a["name"]: a for a in listing}
         self.assertEqual(set(by_name), set(arms.REGISTRY.names()))
         self.assertEqual(by_name["parquet_zstd3_blob"]["selectable"], False)
